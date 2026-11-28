@@ -591,6 +591,7 @@ test('an iMessage final reply survives restart and goes only to its matching tur
   }
   const codex = new CodexClient();
   codex.deliverText = async () => ({ turnId: 'phone-turn' });
+  codex.sessions = async () => [{ id: 'chat', cwd: '/workspace', title: 'Chat' }];
   let bridge = createBridge(config, router, new Providers(config), codex, Messenger);
   await once(bridge.server.listen(0, '127.0.0.1'), 'listening');
   const oldPort = process.env.PORT, oldToken = process.env.BRIDGE_TOKEN;
@@ -617,7 +618,10 @@ test('an iMessage final reply survives restart and goes only to its matching tur
       turn_id: 'voice-turn', prompt: call.text });
     await hook('voice-turn', 'Finished the work from the call.');
     assert.deepEqual(actions, []);
+    await handleHook({ session_id: 'chat', cwd: '/workspace', hook_event_name: 'SessionEnd' });
     receive!({ type: 'message', from: config.USER_PHONE_NUMBER, messageId: 'first', text: 'What is the status?' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(router.textTarget()?.ended, false);
     await hook('desktop-turn', 'Private desktop reply');
     assert.deepEqual(actions, [['typing', true]]);
     await hook('phone-turn', 'The build passed.');

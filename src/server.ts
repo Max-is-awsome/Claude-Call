@@ -148,6 +148,17 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     }
     const e = router.textReply(message);
     if (!e) {
+      const target = router.textTarget();
+      if (!message.replyTo && target?.ended) {
+        // A Codex process can end while its chat remains available to reopen.
+        const available = await codex.sessions().catch(() => []);
+        if (router.textTarget()?.id !== target.id) {
+          await claw.send('The selected chat changed. Send your message again to use the new selection.');
+          return;
+        }
+        const choice = available.find(session => session.id === target.id);
+        if (choice) router.touch(choice.id, choice.cwd);
+      }
       const queued = router.followUp(message);
       if (queued) {
         const reply = expectReply(queued.sessionId, message);
