@@ -330,10 +330,14 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     if (a.cancel || a.ended) await endCalls(router.cancel(a.sessionId));
     res.json({ ok: true });
   });
-  const approvalChecks = new Map<string, number>();
+  const approvalChecks = new Map<string, { expiry: number; requestKey?: string; confirmed?: boolean }>();
   app.post('/internal/watch-approval', (req, res) => {
-    const id = sessionId.parse(req.body?.sessionId);
-    if (router.state.sessions[id] && !router.state.sessions[id].ended) approvalChecks.set(id, Date.now() + 45_000);
+    const { sessionId: id, requestKey } = z.object({
+      sessionId, requestKey: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    }).parse(req.body);
+    if (router.state.sessions[id] && !router.state.sessions[id].ended) {
+      approvalChecks.set(id, { expiry: Date.now() + 45_000, requestKey });
+    }
     res.json({ ok: true });
   });
   function createEvent(a: z.infer<typeof eventInput>, approvalCommand?: string) {
@@ -573,10 +577,20 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       }
       if (approvalChecks.size && Date.now() - lastApprovalCheck >= 3000) {
         lastApprovalCheck = Date.now();
-        await Promise.all([...approvalChecks].map(async ([id, expiry]) => {
-          if (Date.now() >= expiry || router.state.sessions[id]?.ended) { approvalChecks.delete(id); return; }
+        await Promise.all([...approvalChecks].map(async ([id, check]) => {
+          if (Date.now() >= check.expiry || router.state.sessions[id]?.ended) { approvalChecks.delete(id); return; }
           const keys = await codex.approvals(id);
-          if (!keys?.length || router.state.sessions[id]?.ended) return;
+          if (approvalChecks.get(id) !== check || router.state.sessions[id]?.ended) return;
+          if (keys === undefined && check.requestKey && !check.confirmed) {
+            approvalChecks.delete(id);
+            createEvent({
+              sessionId: id, key: `desktop-approval:hook:${check.requestKey}`, kind: 'approval',
+              question: 'Codex requested permission. Check the chat for the pending prompt.',
+            });
+            return;
+          }
+          if (!keys?.length) return;
+          check.confirmed = true;
           for (const key of keys) {
             if (Object.values(router.state.events).some(e => e.sessionId === id && e.key === key)) continue;
             const command = await codex.approvalDetails(id, key);

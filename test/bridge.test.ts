@@ -696,12 +696,16 @@ test('an iMessage final reply survives restart and goes only to its matching tur
   }
 });
 
-test('only a confirmed desktop approval creates an alert and a plain text still reaches Codex', async () => {
+test('confirmed approvals and unavailable desktop approvals send review reminders', async t => {
   const { dir, router } = tempRouter();
   const codex = new CodexClient();
   codex.approvals = async () => ['desktop-approval:1'];
   codex.approvalDetails = async () => undefined;
-  const bridge = createBridge(config, router, new Providers(config), codex);
+  const texts: string[] = [];
+  class Messenger extends Claw {
+    async send(message: string) { texts.push(message); }
+  }
+  const bridge = createBridge({ ...config, CLAW_API_KEY: 'test-key' }, router, new Providers(config), codex, Messenger);
   bridge.server.listen(0, '127.0.0.1'); await once(bridge.server, 'listening');
   const previousPort = process.env.PORT, previousToken = process.env.BRIDGE_TOKEN;
   process.env.PORT = String((bridge.server.address() as { port: number }).port);
@@ -722,6 +726,22 @@ test('only a confirmed desktop approval creates an alert and a plain text still 
     await bridge.tick();
     assert.equal(event.cancelled, false);
     assert.equal(event.callAttempted, false);
+
+    codex.approvals = async () => undefined;
+    const fallback = { ...input, session_id: 'offline-desktop', turn_id: 'example-turn' };
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    t.mock.timers.tick(3000);
+    assert.deepEqual(await handleHook(fallback), {});
+    await bridge.tick();
+    assert.match(texts.at(-1) ?? '', /Codex requested permission[\s\S]+Review it in Codex/);
+    assert.doesNotMatch(texts.at(-1) ?? '', /example-command|React/);
+    const fallbackAlert = Object.values(router.state.events).find(e => e.sessionId === 'offline-desktop');
+    assert.equal(fallbackAlert?.approvalCommand, undefined);
+    assert.equal(fallbackAlert?.callAttempted, false);
+    t.mock.timers.tick(3000);
+    assert.deepEqual(await handleHook(fallback), {});
+    await bridge.tick();
+    assert.equal(texts.length, 2);
   } finally {
     if (previousPort === undefined) delete process.env.PORT; else process.env.PORT = previousPort;
     if (previousToken === undefined) delete process.env.BRIDGE_TOKEN; else process.env.BRIDGE_TOKEN = previousToken;

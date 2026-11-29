@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { localRequest } from './config.js';
@@ -48,7 +49,10 @@ export async function handleHook(payload: Record<string, any>) {
     return message ? { decision: 'block', reason: message.includesText ? `${message.message}\n${reactionGuidance}` : message.message } : {};
   }
   // The hook fires before the reviewer is selected. Let Codex continue, then check the desktop prompt.
-  await localRequest('/watch-approval', { sessionId: id });
+  const requestKey = createHash('sha256')
+    .update(JSON.stringify([turnId, payload.tool_use_id, payload.tool_name, payload.tool_input]))
+    .digest('hex');
+  await localRequest('/watch-approval', { sessionId: id, requestKey });
   return {};
 }
 
