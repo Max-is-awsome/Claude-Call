@@ -418,7 +418,7 @@ test('Claw replies require the allowed sender and exact pending request, and sup
     assert.equal(router.due(Date.now() + 100000).length, 0);
     const late = router.create('chat', 'late', 'Late request', 'approval', 60, Date.now()-61000).event;
     late.textDecision = true;
-    assert.ok(router.claim(late.id));
+    late.callAttempted = true; // A legacy approval may already have placed a call.
     const resolved = router.textReply({...reply,messageId:'reply2',text:`${late.id.slice(0, 8)} NO`});
     assert.equal(resolved?.decision, null);
     assert.equal(resolved?.acknowledged, true);
@@ -454,12 +454,12 @@ test('acknowledgment, resume, expiry, deduplication and restart retain correct c
   const { dir, router: r } = tempRouter();
   try {
     r.touch('one', '/one'); r.touch('two', '/two');
-    const a = r.create('one', 'turn1', 'Continue?', 'question', 90, Date.now() - 100000).event;
+    const a = r.create('one', 'turn1', 'Continue?', 'question', 90, Date.now() - 100000, true).event;
     assert.equal(r.create('one', 'turn1', 'duplicate', 'question', 90).fresh, false);
     assert.equal(r.due().length, 1);
     r.ack(a.id); assert.equal(r.due().length, 0); assert.equal(a.reply, null); assert.equal(a.decision, null);
-    const b = r.create('one', 'turn2', 'Next?', 'question', 90, Date.now() - 100000).event;
-    const c = r.create('two', 'turn3', 'Other?', 'question', 90, Date.now() - 100000).event;
+    const b = r.create('one', 'turn2', 'Next?', 'question', 90, Date.now() - 100000, true).event;
+    const c = r.create('two', 'turn3', 'Other?', 'question', 90, Date.now() - 100000, true).event;
     r.cancel('one'); assert.deepEqual(r.due().map(e => e.id), [c.id]);
     assert.throws(() => r.reply(b.id, 'yes'), /expired/);
     assert.ok(r.claim(c.id)); assert.equal(r.claim(c.id), null);
@@ -503,7 +503,17 @@ test('HTTP auth, preview-safe ACK, PIN-free media, and cancellation during dial'
     assert.equal((await fetch(base + '/internal/status')).status, 401);
     assert.equal((await post('/internal/activity', {}, true)).status, 400);
     assert.equal((await post('/internal/activity', { sessionId: 'one', cwd: '/workspace' })).status, 200);
-    const event = router.create('one', 'turn', 'Test', 'question', 90, Date.now() - 100000).event;
+    const routineResponse = await post('/internal/events', { sessionId: 'one', key: 'routine', question: 'Ready?', kind: 'question' });
+    const routine = router.state.events[(await routineResponse.json()).id];
+    routine.dueAt = Date.now() - 1;
+    await bridge.tick();
+    assert.deepEqual(calls, []);
+    delete routine.emergencyCall; // Events saved before emergency-only calling had no marker.
+    await bridge.tick();
+    assert.deepEqual(calls, []);
+    const urgentResponse = await post('/internal/events', { sessionId: 'one', key: 'urgent', question: 'Emergency test', kind: 'question', urgency: 'urgent' });
+    const event = router.state.events[(await urgentResponse.json()).id];
+    event.dueAt = Date.now() - 1;
     assert.equal((await fetch(`${base}/ack/${event.id}?token=wrong`)).status, 403);
     assert.equal((await fetch(`${base}/ack/${event.id}?token=${event.ackToken}`)).status, 200);
     assert.equal(event.acknowledged, false);
@@ -709,9 +719,8 @@ test('only a confirmed desktop approval creates an alert and a plain text still 
     assert.equal(router.textReply(message), undefined);
     assert.equal(router.followUp(message)?.sessionId, 'permission-chat');
     event.dueAt = Date.now() - 1;
-    codex.approvals = async () => [];
     await bridge.tick();
-    assert.equal(event.cancelled, true);
+    assert.equal(event.cancelled, false);
     assert.equal(event.callAttempted, false);
   } finally {
     if (previousPort === undefined) delete process.env.PORT; else process.env.PORT = previousPort;

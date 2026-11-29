@@ -10,11 +10,11 @@ import { questionLifetimeMs } from './session-router.js';
 const server = new McpServer({ name: 'voice_bridge', version: '1.0.0' });
 const content = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] });
 const identity = { session_id: z.string().min(1).describe('The exact current Codex thread/session ID; never guess or select another chat.'), workspace_path: z.string().min(1) };
-server.tool('ask_user_via_phone', 'Use for questions, choices, blockers, or requests for user action, even when the user is active in Codex. Send the complete question and any choices by iMessage, call through SignalWire after the configured timeout if there is no reply, and return the answer to this chat. Native permission approvals stay in Codex.',
-  { ...identity, question: z.string().min(1).max(4000), urgency: z.enum(['normal', 'urgent']).default('normal') },
-  async ({ session_id, workspace_path, question }, extra) => {
+server.tool('ask_user_via_phone', 'Use for questions, choices, blockers, or requests for user action, even when the user is active in Codex. Send the complete question and any choices by iMessage, and return the answer to this chat. Only urgent questions can trigger a SignalWire call after the configured timeout. Use urgent only for an active emergency that needs immediate attention, such as an ongoing breakage or major accidental deletion. Routine blockers and approvals stay text-only. Native permission approvals stay in Codex.',
+  { ...identity, question: z.string().min(1).max(4000), urgency: z.enum(['normal', 'urgent']).default('normal').describe('Use urgent only for an active emergency requiring immediate attention.') },
+  async ({ session_id, workspace_path, question, urgency }, extra) => {
     await localRequest('/activity', { sessionId: session_id, cwd: workspace_path });
-    const { id } = await localRequest('/events', { sessionId: session_id, key: randomUUID(), question, kind: 'question' });
+    const { id } = await localRequest('/events', { sessionId: session_id, key: randomUUID(), question, kind: 'question', urgency });
     const deadline = Date.now() + questionLifetimeMs;
     while (Date.now() < deadline) {
       extra.signal.throwIfAborted();

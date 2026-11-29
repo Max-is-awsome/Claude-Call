@@ -66,15 +66,16 @@ We will test these together, with the Mac awake and the iPhone nearby:
 
 1. Confirm Claw listener readiness. Send one plain test message and verify the matching reply reaches the listener. Check that the bubble is blue on the iPhone.
 2. Trigger a test question. Reply normally in Messages. Verify the answer reaches Codex and no call follows.
-3. Trigger a second question and leave it unanswered. Confirm the SignalWire number calls after about 60 seconds.
-4. Answer the greeting, reply to the question, and confirm the answer appears in the intended Codex chat.
-5. Call the SignalWire number from your configured iPhone, ask for status, then give a harmless test instruction. Confirm the right chat receives it.
+3. Leave a routine question unanswered and confirm that no call follows.
+4. To test emergency escalation, submit a test question with `urgency: urgent` and leave it unanswered. Confirm the SignalWire number calls after the configured timeout.
+5. Answer the greeting, reply to the question, and confirm the answer appears in the intended Codex chat.
+6. Call the SignalWire number from your configured iPhone, ask for status, then give a harmless test instruction. Confirm the right chat receives it.
 
 Until those steps pass, live audio, actual iPhone delivery, and the account's phone-number capabilities remain unverified.
 
 ## How session delivery works
 
-The daemon is the single owner of a private, atomically written state file. Hooks and MCP use an authenticated local HTTP API. Text `/sessions` and reply with a number to choose a Codex chat. The menu keeps its numbering until you choose or cancel. A new iMessage goes to the last chat that sent a text, including `Done`. Use `/sessions` (or `/session`) to override the destination. The bridge remembers the destination across restarts. Replies to a specific question stay associated with the originating session. The daemon rejects group messages and echoes, and saves the first matching reply before canceling escalation. The bridge sends other texts and incoming reactions directly to the chat owner, steering an active Codex turn or starting one when idle. If no direct receiver is available, the bridge saves the message for the next lifecycle hook. A thumbs-up or thumbs-down on an eligible command approval goes back to the exact desktop approval request. Requests marked for review in Codex stay in the app. Each event gets at most one call attempt. If a reply races with the call request, the daemon tries to stop the call once SignalWire returns its ID.
+The daemon is the single owner of a private, atomically written state file. Hooks and MCP use an authenticated local HTTP API. Text `/sessions` and reply with a number to choose a Codex chat. The menu keeps its numbering until you choose or cancel. A new iMessage goes to the last chat that sent a text, including `Done`. Use `/sessions` (or `/session`) to override the destination. The bridge remembers the destination across restarts. Replies to a specific question stay associated with the originating session. The daemon rejects group messages and echoes, and saves the first matching reply before canceling escalation. The bridge sends other texts and incoming reactions directly to the chat owner, steering an active Codex turn or starting one when idle. If no direct receiver is available, the bridge saves the message for the next lifecycle hook. A thumbs-up or thumbs-down on an eligible command approval goes back to the exact desktop approval request. Requests marked for review in Codex stay in the app. Only questions explicitly marked urgent can trigger a call. Use urgent for emergencies requiring immediate attention, such as an active breakage or major accidental deletion. Routine questions and approval reminders stay text-only. Emergency questions get at most one call attempt. If a reply races with the call request, the daemon tries to stop the call once SignalWire returns its ID.
 
 `/session new` creates a blank chat, selects it, and routes your next iMessage there. It uses the current chat's workspace when available. Codex may show the new chat in its history after the first prompt.
 
@@ -99,7 +100,7 @@ Start ChatGPT with `scripts/start-shared-desktop.sh` after quitting the app to h
 
 For chats loaded in the managed app-server daemon, the bridge can submit directly through that daemon's WebSocket control socket. It refuses to silently resume a chat under another owner. An uncertain submission is flagged for review instead of being automatically replayed.
 
-Inbound calls start in the chat you last explicitly selected with `/sessions`. Outbound calls start in the session that requested the call. Ask to list sessions or switch by title during either call. A call’s selection has no effect on iMessage routing. The bridge checks SignalWire's webhook signature and the caller ID. Confirmed desktop approvals get a reminder to review them in Codex. The bridge checks that the request is still waiting before a call. Ordinary texts still go to the chat.
+Inbound calls start in the chat you last explicitly selected with `/sessions`. Outbound calls start in the session that requested the call. Ask to list sessions or switch by title during either call. A call’s selection has no effect on iMessage routing. The bridge checks SignalWire's webhook signature and the caller ID. Confirmed desktop approvals get a reminder to review them in Codex. The bridge checks that an emergency question is still waiting before placing its call. Ordinary texts still go to the chat.
 
 The Mac must remain awake and online. Restarting the bridge preserves event acknowledgments and dial attempts, but active audio calls are not resumed. Calls are limited to five minutes and outbound attempts are spaced at least one minute apart. Event history and delivered instructions are retained for seven days; undelivered instructions are kept for review.
 

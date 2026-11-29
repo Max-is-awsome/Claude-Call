@@ -17,7 +17,7 @@ const event = z.object({
   callAttempted: z.boolean(), callSid: z.string().nullable(), error: z.string().nullable(), ackToken: z.string(),
   decision: z.enum(['allow', 'deny']).nullable(),
   clawMessageId: z.string().optional(), clawSentAt: z.number().optional(), clawReplyId: z.string().optional(), textDecision: z.boolean().optional(),
-  approvalCommand: z.string().optional(), reactionClaimed: z.boolean().optional(),
+  emergencyCall: z.boolean().optional(), approvalCommand: z.string().optional(), reactionClaimed: z.boolean().optional(),
 });
 const instruction = z.object({ id: z.string(), sessionId: z.string(), text: z.string(), delivered: z.boolean(), uncertain: z.boolean(), createdAt: z.number(), remote: z.boolean().optional() });
 const mirror = z.object({
@@ -80,12 +80,12 @@ export class Router {
     this.state.sessionMenu = undefined;
     this.save();
   }
-  create(sessionId: string, key: string, question: string, kind: BridgeEvent['kind'], delay: number, now = Date.now()) {
+  create(sessionId: string, key: string, question: string, kind: BridgeEvent['kind'], delay: number, now = Date.now(), emergencyCall = false) {
     if (!this.state.sessions[sessionId] || this.state.sessions[sessionId].ended) throw new Error('Unknown or ended session');
     const previous = Object.values(this.state.events).find(e => e.sessionId === sessionId && e.key === key);
     if (previous) return { event: previous, fresh: false };
     if (!(kind === 'approval' && key.startsWith('desktop-approval:'))) this.cancel(sessionId);
-    const e: BridgeEvent = { id: randomUUID(), sessionId, key, question, kind, createdAt: now, dueAt: now + delay * 1000,
+    const e: BridgeEvent = { id: randomUUID(), sessionId, key, question, kind, createdAt: now, dueAt: now + delay * 1000, emergencyCall,
       acknowledged: false, cancelled: false, reply: null, decision: null, callAttempted: false, callSid: null, error: null, ackToken: randomBytes(32).toString('hex') };
     this.state.events[e.id] = e;
     this.save();
@@ -101,8 +101,8 @@ export class Router {
     return calls;
   }
   due(now = Date.now()) {
-    return Object.values(this.state.events).filter(e => e.kind !== 'stop' && !e.cancelled && !e.acknowledged && e.reply === null && !e.callAttempted
-      && e.dueAt <= now && (e.kind !== 'question' || now - e.createdAt < questionLifetimeMs));
+    return Object.values(this.state.events).filter(e => e.kind === 'question' && e.emergencyCall === true && !e.cancelled && !e.acknowledged && e.reply === null && !e.callAttempted
+      && e.dueAt <= now && now - e.createdAt < questionLifetimeMs);
   }
   claim(id: string) {
     const e = this.state.events[id];

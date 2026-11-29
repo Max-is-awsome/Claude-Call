@@ -15,7 +15,7 @@ import { latestUsageLimit, rolloutPath } from './usage-limit.js';
 
 const sessionId = z.string().min(1).max(200);
 const text = z.string().min(1).max(4000);
-const eventInput = z.object({ sessionId, key: z.string().min(1).max(500), question: text, kind: z.enum(['question', 'approval']), textDecision: z.boolean().optional() });
+const eventInput = z.object({ sessionId, key: z.string().min(1).max(500), question: text, kind: z.enum(['question', 'approval']), textDecision: z.boolean().optional(), urgency: z.enum(['normal', 'urgent']).optional() });
 const activityInput = z.object({ sessionId, cwd: z.string().max(4096), summary: z.string().max(4000).optional(), ended: z.boolean().optional(), cancel: z.boolean().optional(), transcript: z.string().max(4096).optional() });
 
 export function createBridge(c: Config, router: Router, providers = new Providers(c), codex = new CodexClient(), Messenger = Claw) {
@@ -340,7 +340,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     const nativeApproval = a.kind === 'approval' && a.key.startsWith('desktop-approval:');
     const oldCalls = nativeApproval ? [] : Object.values(router.state.events)
       .filter(e => e.sessionId === a.sessionId && e.key !== a.key && !e.cancelled && e.callSid).map(e => e.callSid!);
-    const result = router.create(a.sessionId, a.key, a.question, a.kind, c.ESCALATION_TIMEOUT_SECONDS);
+    const result = router.create(a.sessionId, a.key, a.question, a.kind, c.ESCALATION_TIMEOUT_SECONDS, Date.now(), a.kind === 'question' && a.urgency === 'urgent');
     if (result.fresh) {
       if (a.kind === 'approval') {
         result.event.textDecision = a.textDecision === true;
@@ -361,7 +361,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
           e.clawSentAt = Date.now();
           router.save();
           console.info('[Claw] Sent iMessage alert');
-        }).catch(() => { e.error = 'iMessage send failed; SignalWire fallback remains scheduled'; router.save(); });
+        }).catch(() => { e.error = e.emergencyCall ? 'iMessage send failed; emergency call remains scheduled' : 'iMessage send failed'; router.save(); });
       }
     }
     return { id: result.event.id, dueAt: result.event.dueAt, textEnabled: Boolean(c.CLAW_API_KEY) };
@@ -430,7 +430,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     const e = eventId ? router.state.events[eventId] : undefined;
     const outbound = req.path === '/voice/outbound';
     if (outbound) {
-      if (req.body.To !== c.USER_PHONE_NUMBER || req.body.From !== c.SIGNALWIRE_PHONE_NUMBER || !e || e.kind === 'stop' || !e.callAttempted || e.cancelled || e.acknowledged || e.reply !== null || (e.callSid && e.callSid !== req.body.CallSid)) { reject(); return; }
+      if (req.body.To !== c.USER_PHONE_NUMBER || req.body.From !== c.SIGNALWIRE_PHONE_NUMBER || !e || e.kind !== 'question' || !e.emergencyCall || !e.callAttempted || e.cancelled || e.acknowledged || e.reply !== null || (e.callSid && e.callSid !== req.body.CallSid)) { reject(); return; }
       e.callSid = req.body.CallSid; router.save();
     } else if (req.body.From !== c.USER_PHONE_NUMBER || req.body.To !== c.SIGNALWIRE_PHONE_NUMBER || eventId) { reject(); return; }
     const selected = outbound ? router.state.sessions[e!.sessionId] : router.selected();
@@ -586,12 +586,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         }));
       }
       for (const e of router.due()) {
-        if (Date.now() - e.createdAt > 3600000) { e.cancelled = true; router.save(); continue; }
         if (Date.now() - lastDial < 60000) break;
-        if (e.kind === 'approval' && e.key.startsWith('desktop-approval:')) {
-          const keys = await codex.approvals(e.sessionId);
-          if (!keys?.includes(e.key)) { e.cancelled = true; router.save(); continue; }
-        }
         if (!router.claim(e.id)) continue;
         lastDial = Date.now();
         console.info('[Escalation] Timeout reached, placing SignalWire call');
