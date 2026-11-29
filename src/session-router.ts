@@ -7,6 +7,7 @@ import type { SessionChoice } from './codex-client.js';
 
 const session = z.object({ id: z.string(), cwd: z.string(), updatedAt: z.number(), summary: z.string(), ended: z.boolean(),
   transcript: z.string().optional(), alertedUsageTurn: z.string().optional(), title: z.string().optional(),
+  completionTiming: z.object({ turnId: z.string(), startedAt: z.number() }).optional(),
   notifiedDoneTurn: z.string().optional(), pendingDoneTurn: z.string().optional(), remoteTurn: z.string().optional(),
 });
 const event = z.object({

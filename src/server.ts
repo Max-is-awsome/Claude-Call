@@ -238,9 +238,9 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     catch { res.json({ sent: false, uncertain: true, reason: 'Reaction delivery is unconfirmed. Do not retry automatically.' }); }
   });
   app.post('/internal/turn-text', (req, res) => {
-    const { sessionId: id, turnId, final, prompt, clear } = z.object({
+    const { sessionId: id, turnId, final, prompt, started, clear } = z.object({
       sessionId, turnId: sessionId.optional(), final: z.string().max(60000).optional(),
-      prompt: z.string().max(4000).optional(), clear: z.boolean().optional(),
+      prompt: z.string().max(4000).optional(), started: z.boolean().optional(), clear: z.boolean().optional(),
     }).parse(req.body);
     if (turnId) activeTurns.set(id, turnId);
     const session = router.state.sessions[id];
@@ -250,6 +250,18 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       router.save();
     }
     if (clear) { activeTurns.delete(id); if (replies.delete(id)) { saveReplies(); updateTyping(); } }
+    if (session && clear && (!turnId || session.completionTiming?.turnId === turnId)) {
+      session.completionTiming = undefined;
+      router.save();
+    }
+    if (session && started && turnId && session.completionTiming?.turnId !== turnId) {
+      session.completionTiming = { turnId, startedAt: Date.now() };
+      router.save();
+    }
+    const timing = session?.completionTiming;
+    const finishedTrackedTurn = timing !== undefined && timing.turnId === turnId && final !== undefined;
+    if (session && finishedTrackedTurn) session.completionTiming = undefined;
+    const longTurn = finishedTrackedTurn && Date.now() - timing.startedAt > 120_000;
     const reply = replies.get(id);
     let reactionGuidance = false;
     if (reply && turnId) {
@@ -267,12 +279,14 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         updateTyping();
         flushFinal(id, reply);
       }
-    } else if (turnId && final?.trim()) {
+    } else if (longTurn && turnId && final?.trim()) {
       if (session && session.remoteTurn !== turnId && session.notifiedDoneTurn !== turnId && session.pendingDoneTurn !== turnId) {
         session.pendingDoneTurn = turnId;
-        router.save();
-        flushDone(id);
       }
+    }
+    if (finishedTrackedTurn) {
+      router.save();
+      flushDone(id);
     }
     res.json({ ok: true, reactionGuidance });
   });

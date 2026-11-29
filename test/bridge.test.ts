@@ -577,7 +577,8 @@ test('hooks deliver queued instructions and leave permissions to Codex', async (
   }
 });
 
-test('an iMessage final reply survives restart and goes only to its matching turn', async () => {
+test('an iMessage final reply survives restart and goes only to its matching turn', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const { dir, router } = tempRouter();
   const actions: unknown[] = [];
   let clawReady = true;
@@ -602,6 +603,20 @@ test('an iMessage final reply survives restart and goes only to its matching tur
   });
   try {
     router.select({ id: 'another-chat', cwd: '/workspace', title: 'Another chat' });
+    const start = (turn_id: string) => handleHook({
+      session_id: 'chat', cwd: '/workspace', hook_event_name: 'UserPromptSubmit', turn_id,
+    });
+    await start('desktop-short');
+    t.mock.timers.tick(119_999);
+    await hook('desktop-short', 'Finished the work.');
+    await start('desktop-two-minutes');
+    t.mock.timers.tick(120_000);
+    await hook('desktop-two-minutes', 'Finished the work.');
+    await hook('desktop-unknown', 'Finished the work.');
+    assert.deepEqual(actions, []);
+    await start('desktop-done');
+    t.mock.timers.tick(120_001);
+    await hook('desktop-two-minutes', 'Finished the work.');
     await hook('desktop-done', 'Finished the work.');
     await hook('desktop-done', 'Finished the work.');
     assert.deepEqual(actions.splice(0), [['text', 'Done']]);
@@ -616,6 +631,7 @@ test('an iMessage final reply survives restart and goes only to its matching tur
     Object.assign(call, { remote: true, uncertain: true });
     await handleHook({ session_id: 'chat', cwd: '/workspace', hook_event_name: 'UserPromptSubmit',
       turn_id: 'voice-turn', prompt: call.text });
+    t.mock.timers.tick(120_001);
     await hook('voice-turn', 'Finished the work from the call.');
     assert.deepEqual(actions, []);
     await handleHook({ session_id: 'chat', cwd: '/workspace', hook_event_name: 'SessionEnd' });

@@ -29,7 +29,7 @@ export async function handleHook(payload: Record<string, any>) {
   if (kind !== 'Stop' && kind !== 'PermissionRequest') {
     let context;
     if (turnId || kind === 'Interrupt' || kind === 'SessionEnd') context = await localRequest('/turn-text', {
-      sessionId: id, turnId, clear: kind === 'Interrupt' || kind === 'SessionEnd',
+      sessionId: id, turnId, started: kind === 'UserPromptSubmit', clear: kind === 'Interrupt' || kind === 'SessionEnd',
       prompt: kind === 'UserPromptSubmit' && typeof payload.prompt === 'string' && payload.prompt.length <= 4000 ? payload.prompt : undefined,
     });
     if (['PreToolUse', 'PostToolUse', 'SessionStart', 'UserPromptSubmit'].includes(kind)) {
