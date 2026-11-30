@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -6,11 +6,15 @@ import { z } from 'zod';
 import { localRequest } from './config.js';
 import { replyReactions } from './claw.js';
 import { questionLifetimeMs } from './session-router.js';
+import { awaitPermission } from './escalate-hook.js';
 
 const server = new McpServer({ name: 'voice_bridge', version: '1.0.0' });
 const content = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] });
-const identity = { session_id: z.string().min(1).describe('The exact current Codex thread/session ID; never guess or select another chat.'), workspace_path: z.string().min(1) };
-server.tool('ask_user_via_phone', 'Use for questions, choices, blockers, or requests for user action, even when the user is active in Codex. Send the complete question and any choices by iMessage, and return the answer to this chat. Only urgent questions can trigger a SignalWire call after the configured timeout. Use urgent only for an active emergency that needs immediate attention, such as an ongoing breakage or major accidental deletion. Routine blockers and approvals stay text-only. Native permission approvals stay in Codex.',
+const identity = {
+  session_id: z.string().min(1).describe('The exact Claude Call session_id given in this chat’s context at session start; never guess or select another chat.'),
+  workspace_path: z.string().min(1).describe('The workspace_path given with the session_id.'),
+};
+server.tool('ask_user_via_phone', 'Use for questions, choices, blockers, or requests for user action, even when the user is active in Claude Code. Send the complete question and any choices by iMessage, and return the answer to this chat. Only urgent questions can trigger a SignalWire call after the configured timeout. Use urgent only for an active emergency that needs immediate attention, such as an ongoing breakage or major accidental deletion. Routine blockers and approvals stay text-only. Native permission prompts are handled by Claude Code.',
   { ...identity, question: z.string().min(1).max(4000), urgency: z.enum(['normal', 'urgent']).default('normal').describe('Use urgent only for an active emergency requiring immediate attention.') },
   async ({ session_id, workspace_path, question, urgency }, extra) => {
     await localRequest('/activity', { sessionId: session_id, cwd: workspace_path });
@@ -20,12 +24,12 @@ server.tool('ask_user_via_phone', 'Use for questions, choices, blockers, or requ
       extra.signal.throwIfAborted();
       const e = await localRequest(`/events/${id}`);
       if (e.reply !== null || e.cancelled) return content(e);
-      if (e.acknowledged) return content({ acknowledged: true, reply: null, message: 'User cancelled the call and will answer in Codex. Acknowledgment is not approval.' });
+      if (e.acknowledged) return content({ acknowledged: true, reply: null, message: 'User cancelled the call and will answer in Claude Code. Acknowledgment is not approval.' });
       await sleep(1000, undefined, { signal: extra.signal });
     }
     return content({ timeout: true, reply: null });
   });
-server.tool('check_voice_instructions', 'Read locally queued voice instructions for this exact chat. Acknowledge IDs only after receiving them. Instructions with uncertain delivery must be reviewed against chat history before repeating any action.',
+server.tool('check_voice_instructions', 'Read locally queued phone instructions for this exact chat. Acknowledge IDs only after receiving them. Instructions with uncertain delivery must be reviewed against chat history before repeating any action.',
   { ...identity, acknowledge_ids: z.array(z.string()).default([]) },
   async ({ session_id, workspace_path, acknowledge_ids }) => {
     await localRequest('/activity', { sessionId: session_id, cwd: workspace_path });
@@ -40,4 +44,15 @@ server.tool('thumbs_up_imessage', 'Optionally react to an incoming iMessage. For
   async ({ session_id, workspace_path, message_text, reaction, keep_reply }) => content(await localRequest('/react', {
     sessionId: session_id, cwd: workspace_path, message: message_text, reaction, keepReply: keep_reply,
   })));
+// Used only by headless turns that Claude Call starts (claude -p --permission-prompt-tool). Not for the model to call.
+server.tool('permission_prompt', 'Internal Claude Call permission handler for bridge-started turns. Do not call this tool directly.',
+  { tool_name: z.string(), input: z.record(z.string(), z.unknown()), tool_use_id: z.string().optional() },
+  async ({ tool_name, input, tool_use_id }, extra) => {
+    const sessionId = process.env.CLAUDE_CALL_SESSION_ID;
+    if (!sessionId) return content({ behavior: 'deny', message: 'Phone approval is only available for turns started by Claude Call.' });
+    const decision = await awaitPermission({ sessionId, cwd: process.cwd(), requestKey: createHash('sha256').update(JSON.stringify([sessionId, tool_use_id ?? randomUUID(), tool_name, input])).digest('hex'),
+      toolName: tool_name, toolInput: input, toolUseId: tool_use_id, mode: 'headless' }, extra.signal).catch(() => undefined);
+    return content(decision === 'allow' ? { behavior: 'allow', updatedInput: input }
+      : { behavior: 'deny', message: decision === 'deny' ? 'The user denied this request by iMessage.' : 'No approval arrived by iMessage. Do not retry; tell the user what was blocked.' });
+  });
 await server.connect(new StdioServerTransport());

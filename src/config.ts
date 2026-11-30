@@ -30,7 +30,8 @@ export function serverConfig() {
     ELEVENLABS_VOICE_ID: z.preprocess(value => value || 'pNInz6obpgDQGcFmaJgB', z.string().regex(/^[A-Za-z0-9_-]{1,80}$/)),
     PORT: z.coerce.number().int().min(1024).max(65535).default(3456),
     ESCALATION_TIMEOUT_SECONDS: z.coerce.number().int().min(5).max(3600).default(60),
-    CODEX_BIN: z.string().default('codex'),
+    APPROVAL_WAIT_SECONDS: z.coerce.number().int().min(5).max(540).default(60),
+    CLAUDE_BIN: z.string().default('claude'),
   }).safeParse(process.env);
   if (!result.success) throw new Error(`Set valid values in .env for: ${[...new Set(result.error.issues.map(issue => issue.path.join('.')))].join(', ')}`);
   return result.data;

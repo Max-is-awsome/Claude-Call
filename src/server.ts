@@ -1,24 +1,35 @@
 import express from 'express';
 import { createServer } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { z } from 'zod';
 import { serverConfig, projectRoot, type Config } from './config.js';
-import { Router, type BridgeEvent, type MirroredReply } from './session-router.js';
+import { Router, questionLifetimeMs, type MirroredReply } from './session-router.js';
 import { Providers, equalSecret, validSignature, xml } from './providers.js';
-import { CodexClient, DeliveryError, effortLevels } from './codex-client.js';
+import { ClaudeClient, DeliveryError, effortLevels } from './claude-client.js';
 import { bridgeVoice, type VoiceContext } from './voice-session.js';
 import { Claw, replyReactions, type ClawMessage, type ReplyReaction } from './claw.js';
-import { latestUsageLimit, rolloutPath } from './usage-limit.js';
+import { latestUsageLimit, transcriptPath } from './usage-limit.js';
 
 const sessionId = z.string().min(1).max(200);
 const text = z.string().min(1).max(4000);
 const eventInput = z.object({ sessionId, key: z.string().min(1).max(500), question: text, kind: z.enum(['question', 'approval']), textDecision: z.boolean().optional(), urgency: z.enum(['normal', 'urgent']).optional() });
+const secretPattern = /[\r\n]|cm_live_|swapi_|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{12,}|(?:api[_-]?key|token|password|secret|authorization)\s*[:=]/i;
+/** A short, secret-free description of a permission request that can be approved by reaction, or undefined. */
+export function reviewableRequest(tool: string, input: unknown) {
+  const i = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  const field = tool === 'Bash' ? i.command : ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(tool) ? i.file_path ?? i.notebook_path
+    : tool === 'WebFetch' ? i.url : undefined;
+  if (typeof field !== 'string') return;
+  const value = field.trim();
+  if (!value || value.length > 600 || secretPattern.test(value)) return;
+  return tool === 'Bash' ? value : `${tool} ${value}`;
+}
 const activityInput = z.object({ sessionId, cwd: z.string().max(4096), summary: z.string().max(4000).optional(), ended: z.boolean().optional(), cancel: z.boolean().optional(), transcript: z.string().max(4096).optional() });
 
-export function createBridge(c: Config, router: Router, providers = new Providers(c), codex = new CodexClient(), Messenger = Claw) {
+export function createBridge(c: Config, router: Router, providers = new Providers(c), claude = new ClaudeClient(c.CLAUDE_BIN, undefined, resolve(projectRoot, 'data/claude-settings.json')), Messenger = Claw) {
   const startedAt = Date.now();
   const app = express();
   app.disable('x-powered-by');
@@ -34,6 +45,9 @@ export function createBridge(c: Config, router: Router, providers = new Provider
   const replies = new Map(Object.entries(router.state.mirroredReplies ?? {}));
   const saveReplies = () => { router.state.mirroredReplies = Object.fromEntries(replies); router.save(); };
   const activeTurns = new Map<string, string>();
+  const runningTurns = new Map<string, number>();
+  // An interrupted turn fires no Stop hook, so a turn with no hook activity for ten minutes counts as idle.
+  const turnRunning = (id: string) => claude.busy(id) || (runningTurns.has(id) && Date.now() - (router.state.sessions[id]?.updatedAt ?? 0) < 600_000);
   let typing = false;
   const updateTyping = () => {
     const active = [...replies.values()].some(reply => reply.finalText === undefined && reply.reaction !== 'final'
@@ -79,19 +93,16 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       };
       if (usage) {
         remember();
-        const limits = await codex.usage().catch(() => undefined);
-        if (!limits) { await claw.send('I couldn’t read your Codex usage right now. Try /usage again in a moment.'); return; }
-        const format = (percent: number | undefined) => percent === undefined ? 'unavailable' : `${percent}% used`;
-        await claw.send(`Codex usage\n5-hour limit: ${format(limits.fiveHour)}\nWeekly limit: ${format(limits.weekly)}`);
+        await claw.send('Claude Code doesn’t share plan usage with other apps. Run /usage in Claude Code to see it.');
       } else if (start) {
         // Claim the incoming message first. A timed-out create may have succeeded.
         remember();
         let choice;
-        try { choice = await codex.startSession(router.textTarget()?.cwd || undefined); }
+        try { choice = await claude.startSession(router.textTarget()?.cwd || undefined); }
         catch { await claw.send('I couldn’t confirm the new session. Check /sessions before trying again.'); return; }
         router.select(choice);
         sessionSwitch++;
-        await claw.send('New Codex session created and selected. Send your first message whenever you’re ready.');
+        await claw.send('New Claude Code session created and selected. Send your first message whenever you’re ready.');
       } else if (model || effort) {
         remember();
         const selected = router.textTarget();
@@ -99,25 +110,25 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         if (effort) {
           const level = (effort[1] ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
           if (!Object.hasOwn(effortLevels, level)) {
-            await claw.send('Use /effort followed by low, medium, high, extra high, or ultra.');
+            await claw.send('Use /effort followed by low, medium, high, extra high, or max.');
             return;
           }
           let applied: boolean;
-          try { applied = await codex.setEffort(selected.id, effortLevels[level as keyof typeof effortLevels]); }
-          catch { await claw.send('I couldn’t confirm the effort change. Check the effort setting in Codex.'); return; }
-          await claw.send(applied ? `Effort set to ${level} for the next turn.` : `The selected model doesn’t support ${level} effort.`);
+          try { applied = await claude.setEffort(selected.id, effortLevels[level as keyof typeof effortLevels]); }
+          catch { await claw.send('I couldn’t save the effort change.'); return; }
+          await claw.send(applied ? `Effort set to ${level} for the next turn started from your phone.` : `I couldn’t use ${level} effort.`);
           return;
         }
         if (!model) return;
         if (!model[1]?.trim() || model[1].length > 100) { await claw.send('Send /model followed by the model name.'); return; }
         let name: string | null | undefined;
-        try { name = await codex.setModel(selected.id, model[1]); }
-        catch { await claw.send('I couldn’t confirm the model change. Check the model in Codex.'); return; }
-        await claw.send(name ? `Model set to ${name} for the next turn.` : 'I couldn’t match that model name.');
+        try { name = await claude.setModel(selected.id, model[1]); }
+        catch { await claw.send('I couldn’t save the model change.'); return; }
+        await claw.send(name ? `Model set to ${name} for the next turn started from your phone.` : 'I couldn’t match that model name. Try fable, opus, sonnet, or haiku, with an optional version.');
       } else if (list) {
         if (!menu) {
-          const available = await codex.sessions();
-          if (!available.length) { await claw.send('No Codex sessions are available.'); return; }
+          const available = await claude.sessions();
+          if (!available.length) { await claw.send('No Claude Code sessions are available.'); return; }
           available.forEach(choice => router.rememberSession(choice));
           router.state.sessionMenu = available.map(choice => choice.id);
         }
@@ -136,7 +147,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       } else {
         const target = menu![Number(input) - 1];
         if (!target) { await claw.send('That number isn’t in the menu. Reply with a listed number or cancel.'); return; }
-        const available = await codex.sessions();
+        const available = await claude.sessions();
         const choice = available.find(session => session.id === target);
         if (!choice) { await claw.send('That session is unavailable. Choose another number or cancel and reopen /sessions.'); return; }
         router.select(choice);
@@ -150,8 +161,8 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     if (!e) {
       const target = router.textTarget();
       if (!message.replyTo && target?.ended) {
-        // A Codex process can end while its chat remains available to reopen.
-        const available = await codex.sessions().catch(() => []);
+        // A Claude Code process can end while its chat remains available to resume.
+        const available = await claude.sessions().catch(() => []);
         if (router.textTarget()?.id !== target.id) {
           await claw.send('The selected chat changed. Send your message again to use the new selection.');
           return;
@@ -167,8 +178,8 @@ export function createBridge(c: Config, router: Router, providers = new Provider
             reply.turnId = result.turnId;
             saveReplies();
           }
-          console.info('[Claw] Follow-up', result.delivered ? 'accepted by Codex' : 'saved for a Codex hook');
-          if (!result.delivered) await claw.send(result.message ?? 'Delivery is unconfirmed.');
+          console.info('[Claw] Follow-up', result.delivered ? 'started in Claude Code' : result.active ? 'queued for the running turn' : 'saved for a Claude Code hook');
+          if (!result.delivered && !result.active) await claw.send(result.message ?? 'Delivery is unconfirmed.');
         }).catch(() => console.error('[Claw] Follow-up delivery failed; message is queued'));
       } else if (!message.replyTo && (!router.textTarget() || router.textTarget()?.ended)
         && !router.state.instructions.some(item => item.id === `claw:${message.messageId}`)) {
@@ -190,24 +201,23 @@ export function createBridge(c: Config, router: Router, providers = new Provider
   }, reaction => {
     const event = Object.values(router.state.events).find(e => e.kind === 'approval' && e.clawMessageId === reaction.messageId);
     if (event && (reaction.reactionType === 'like' || reaction.reactionType === 'dislike') && (event.approvalCommand || event.textDecision)) {
-      if (event.cancelled || event.acknowledged || event.reply !== null || event.reactionClaimed || Date.now() > event.dueAt) return;
+      if (event.reactionClaimed || event.reply !== null) return;
+      if (event.cancelled || event.acknowledged || Date.now() > event.dueAt) {
+        event.reactionClaimed = true;
+        router.save();
+        void claw.send('That request already moved to Claude Code. Review it there.').catch(() => {});
+        return;
+      }
       event.reactionClaimed = true;
-      router.save();
       const allow = reaction.reactionType === 'like';
-      void (async () => {
-        if (event.approvalCommand && !await codex.decideApproval(event.sessionId, event.key, event.approvalCommand, allow)) {
-          await claw.send('That approval could not be applied. Review it in Codex.');
-          return;
-        }
-        if (!event.cancelled) router.reply(event.id, allow ? 'Yes' : 'No', allow ? 'allow' : 'deny');
-        if (event.callSid) await endCalls([event.callSid]);
-      })().catch(() => console.warn('[Claw] Approval reaction outcome unconfirmed'));
+      router.reply(event.id, allow ? 'Yes' : 'No', allow ? 'allow' : 'deny');
+      if (event.callSid) void endCalls([event.callSid]);
       return;
     }
     const queued = router.recordReaction(reaction);
     if (!queued) return;
     void deliver(queued.sessionId, queued.text, queued.id).then(result => {
-      console.info('[Claw] Reaction', result.delivered ? 'accepted by Codex' : 'saved for a Codex hook');
+      console.info('[Claw] Reaction', result.delivered ? 'started in Claude Code' : 'saved for a Claude Code hook');
     }).catch(() => console.error('[Claw] Reaction delivery failed; reaction is queued'));
   });
   app.post('/internal/status-text', async (req, res) => {
@@ -238,11 +248,16 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     catch { res.json({ sent: false, uncertain: true, reason: 'Reaction delivery is unconfirmed. Do not retry automatically.' }); }
   });
   app.post('/internal/turn-text', (req, res) => {
-    const { sessionId: id, turnId, final, prompt, started, clear } = z.object({
+    const body = z.object({
       sessionId, turnId: sessionId.optional(), final: z.string().max(60000).optional(),
       prompt: z.string().max(4000).optional(), started: z.boolean().optional(), clear: z.boolean().optional(),
     }).parse(req.body);
+    const { sessionId: id, final, prompt, started, clear } = body;
+    // Claude Code hooks carry no turn ID, so each submitted prompt gets one here.
+    const turnId = body.turnId ?? (started ? randomUUID() : clear ? undefined : activeTurns.get(id));
     if (turnId) activeTurns.set(id, turnId);
+    if (started) runningTurns.set(id, Date.now());
+    if (final !== undefined || clear) runningTurns.delete(id);
     const session = router.state.sessions[id];
     if (session && turnId && prompt && router.state.instructions.some(item => item.remote && item.sessionId === id
       && !item.delivered && item.uncertain && item.text === prompt.trim())) {
@@ -288,7 +303,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       router.save();
       flushDone(id);
     }
-    res.json({ ok: true, reactionGuidance });
+    res.json({ ok: true, reactionGuidance, turnId });
   });
   function flushDone(id: string) {
     const session = router.state.sessions[id];
@@ -322,29 +337,37 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     for (const part of final.match(/[\s\S]{1,1800}/gu) ?? []) {
       await sendFromSession(id, part);
     }
-    console.info('[Claw] Sent Codex final reply');
+    console.info('[Claw] Sent Claude Code final reply');
   }
   app.post('/internal/activity', async (req, res) => {
     const a = activityInput.parse(req.body);
-    router.touch(a.sessionId, a.cwd, a.summary, a.ended, a.transcript ? rolloutPath(a.transcript, a.sessionId) : undefined);
+    router.touch(a.sessionId, a.cwd, a.summary, a.ended, a.transcript ? transcriptPath(a.transcript, a.sessionId) : undefined);
     if (a.cancel || a.ended) await endCalls(router.cancel(a.sessionId));
     res.json({ ok: true });
   });
-  const approvalChecks = new Map<string, { expiry: number; requestKey?: string; confirmed?: boolean }>();
-  app.post('/internal/watch-approval', (req, res) => {
-    const { sessionId: id, requestKey } = z.object({
-      sessionId, requestKey: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-    }).parse(req.body);
-    if (router.state.sessions[id] && !router.state.sessions[id].ended) {
-      approvalChecks.set(id, { expiry: Date.now() + 45_000, requestKey });
-    }
+  const permissionInput = z.object({
+    sessionId, cwd: z.string().min(1).max(4096), requestKey: z.string().regex(/^[a-f0-9]{64}$/), toolName: z.string().min(1).max(200),
+    toolInput: z.unknown(), toolUseId: z.string().max(200).optional(), mode: z.enum(['interactive', 'headless']),
+  });
+  app.post('/internal/permission', (req, res) => {
+    const a = permissionInput.parse(req.body);
+    if (!router.state.sessions[a.sessionId] || router.state.sessions[a.sessionId].ended) router.touch(a.sessionId, a.cwd);
+    const waitSeconds = a.mode === 'headless' ? questionLifetimeMs / 1000 : c.APPROVAL_WAIT_SECONDS;
+    const summary = reviewableRequest(a.toolName, a.toolInput);
+    const result = createEvent({ sessionId: a.sessionId, key: `permission:${a.requestKey}`, kind: 'approval',
+      question: summary ?? `Claude Code wants to use ${a.toolName.slice(0, 80)}.` }, summary, waitSeconds);
+    res.json({ id: result.id, waitSeconds });
+  });
+  app.post('/internal/permission/expire', (req, res) => {
+    const e = router.state.events[z.object({ id: z.string() }).parse(req.body).id];
+    if (e?.kind === 'approval' && e.reply === null) { e.cancelled = true; router.save(); }
     res.json({ ok: true });
   });
-  function createEvent(a: z.infer<typeof eventInput>, approvalCommand?: string) {
-    const nativeApproval = a.kind === 'approval' && a.key.startsWith('desktop-approval:');
+  function createEvent(a: z.infer<typeof eventInput>, approvalCommand?: string, delay = c.ESCALATION_TIMEOUT_SECONDS) {
+    const nativeApproval = a.kind === 'approval' && a.key.startsWith('permission:');
     const oldCalls = nativeApproval ? [] : Object.values(router.state.events)
       .filter(e => e.sessionId === a.sessionId && e.key !== a.key && !e.cancelled && e.callSid).map(e => e.callSid!);
-    const result = router.create(a.sessionId, a.key, a.question, a.kind, c.ESCALATION_TIMEOUT_SECONDS, Date.now(), a.kind === 'question' && a.urgency === 'urgent');
+    const result = router.create(a.sessionId, a.key, a.question, a.kind, delay, Date.now(), a.kind === 'question' && a.urgency === 'urgent');
     if (result.fresh) {
       if (a.kind === 'approval') {
         result.event.textDecision = a.textDecision === true;
@@ -356,7 +379,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         const e = result.event;
         const alert = e.kind === 'approval' ? 'Quick approval check' : 'Hey, I could use your help.';
         const options = e.kind === 'approval'
-          ? e.approvalCommand ? 'React 👍 to approve once or 👎 to deny.' : 'Review it in Codex.'
+          ? e.approvalCommand ? 'React 👍 to approve once or 👎 to deny.' : 'Review it in Claude Code.'
           : 'Just text me back when you can.';
         const summary = e.kind === 'approval' ? e.question : e.question.slice(0, 1500);
         void sendFromSession(e.sessionId, `${alert}\n${summary}\n\n${options}`).then(result => {
@@ -383,8 +406,9 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     const a = z.object({ sessionId, deliveredIds: z.array(z.string()).max(100).optional(), turnId: sessionId.optional() }).parse(req.body);
     if (a.deliveredIds) router.delivered(a.sessionId, a.deliveredIds);
     const reply = replies.get(a.sessionId);
-    if (reply && a.turnId && a.deliveredIds?.includes(`claw:${reply.messageId}`)) { reply.turnId = a.turnId; saveReplies(); }
-    res.json({ instructions: router.pending(a.sessionId) });
+    const turnId = a.turnId ?? activeTurns.get(a.sessionId);
+    if (reply && turnId && a.deliveredIds?.includes(`claw:${reply.messageId}`)) { reply.turnId = turnId; saveReplies(); }
+    res.json({ instructions: router.pending(a.sessionId), turnId });
   });
   app.get('/internal/status', (_req, res) => res.json({ sessions: Object.values(router.state.sessions), active: router.selected() ?? null }));
 
@@ -396,7 +420,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     const e = ackEvent(req.params.id, req.query.token);
     if (!e) { res.sendStatus(403); return; }
     // GET only renders: preview crawlers must not acknowledge notifications.
-    res.type('html').send(`<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Codex notification</title><style>body{font:20px system-ui;max-width:32rem;margin:3rem auto;padding:1rem}button{font:inherit;padding:1rem;border-radius:.5rem}</style><h1>Codex notification</h1><p>Stop the escalation call for this notification.</p><form method="post" action="/ack/${e.id}"><input type="hidden" name="token" value="${e.ackToken}"><button>Acknowledge — don’t call</button></form></html>`);
+    res.type('html').send(`<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Claude Call notification</title><style>body{font:20px system-ui;max-width:32rem;margin:3rem auto;padding:1rem}button{font:inherit;padding:1rem;border-radius:.5rem}</style><h1>Claude Call notification</h1><p>Stop the escalation call for this notification.</p><form method="post" action="/ack/${e.id}"><input type="hidden" name="token" value="${e.ackToken}"><button>Acknowledge — don’t call</button></form></html>`);
   });
   app.post('/ack/:id', async (req, res) => {
     const e = ackEvent(req.params.id, req.body.token);
@@ -457,15 +481,22 @@ export function createBridge(c: Config, router: Router, providers = new Provider
   async function deliver(id: string, message: string, instructionId: string, allowHookFallback = true) {
     const queued = router.queue(id, message, instructionId);
     if (queued.delivered) return { delivered: true };
+    // A running turn picks the message up at its next tool call or when it stops.
+    if (turnRunning(id)) return { delivered: false, queued: true, active: true,
+      message: 'Queued. The chat is working and will read it at its next step.' };
     // Keep hooks from consuming the same instruction during direct submission.
     queued.uncertain = true;
     queued.remote = true;
     router.save();
     try {
-      const result = await codex.deliverText(id, message, instructionId);
-      const session = router.state.sessions[id];
-      if (session && result.turnId) session.remoteTurn = result.turnId;
+      const result = await claude.deliverText(id, message, instructionId, router.state.sessions[id]?.cwd);
       router.delivered(id, [instructionId]);
+      void result.done?.then(code => {
+        if (code === 0) return;
+        const pending = replies.get(id);
+        if (pending && pending.finalText === undefined) { replies.delete(id); saveReplies(); updateTyping(); }
+        if (claw.connected) void claw.send('Claude Code stopped before it could reply. Check the session on your Mac.').catch(() => {});
+      });
       return { delivered: true, turnId: result.turnId };
     } catch (error) {
       // shortcut: ambiguous transport failures require manual review; don't auto-retry a possibly accepted turn.
@@ -479,8 +510,8 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       if (!allowHookFallback) return { delivered: false, uncertain: true,
         message: 'Direct delivery is unconfirmed. Tell the caller to check the chat before repeating the instruction.' };
       return { delivered: false, queued: true, message: queued.uncertain
-        ? 'Saved locally. Delivery to Codex is unconfirmed; check the chat before retrying.'
-        : 'Queued for the next Codex lifecycle hook or MCP poll. The chat has not received it yet.' };
+        ? 'Saved locally. Delivery to Claude Code is unconfirmed; check the chat before retrying.'
+        : 'Saved for the next time this chat runs in Claude Code. It hasn’t received it yet.' };
     }
   }
   server.on('upgrade', (req, socket, head) => {
@@ -491,29 +522,23 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     console.info('SignalWire media upgrade accepted');
     let callSessionId = grant.sessionId;
     ws.handleUpgrade(req, socket, head, phone => bridgeVoice(phone, c, grant, {
-      usage: async () => {
-        const limits = await codex.usage();
-        const remaining = (used?: number) => used === undefined ? null : Math.max(0, Number((100 - used).toFixed(2)));
-        return { fiveHourPercentLeft: remaining(limits.fiveHour), weeklyPercentLeft: remaining(limits.weekly) };
-      },
       changeSettings: async ({ model, effort }) => {
         const id = callSessionId;
         if (!router.state.sessions[id] || router.state.sessions[id].ended) {
-          return { error: 'Choose an available Codex session first.' };
+          return { error: 'Choose an available Claude Code session first.' };
         }
         const value = effort ? effortLevels[effort] : undefined;
         if (model) {
-          const name = await codex.setModel(id, model, value);
-          if (name === null) return { error: 'That model does not support the requested effort. No settings changed.' };
-          if (!name) return { error: 'No unique model matched. Ask the caller for the model family and version.' };
-          return { model: name, effort, applies: 'next turn' };
+          const name = await claude.setModel(id, model, value);
+          if (!name) return { error: 'No model matched. Ask the caller for fable, opus, sonnet, or haiku, with an optional version.' };
+          return { model: name, effort, applies: 'next turn started from the phone' };
         }
-        if (!value || !await codex.setEffort(id, value)) return { error: 'The current model does not support that effort.' };
-        return { effort, applies: 'next turn' };
+        if (!value || !await claude.setEffort(id, value)) return { error: 'That effort level is unavailable.' };
+        return { effort, applies: 'next turn started from the phone' };
       },
-      sessions: async () => (await codex.sessions()).map(({id, title, cwd}) => ({ id, title, workspace: cwd, selected: id === callSessionId })),
+      sessions: async () => (await claude.sessions()).map(({id, title, cwd}) => ({ id, title, workspace: cwd, selected: id === callSessionId })),
       switchSession: async (query, id, workspace) => {
-        const sessions = await codex.sessions();
+        const sessions = await claude.sessions();
         const needle = query.trim().toLowerCase();
         const candidates = workspace ? sessions.filter(s => s.cwd === workspace) : sessions;
         const exact = candidates.filter(s => s.title.toLowerCase() === needle);
@@ -529,7 +554,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       status: async () => {
         const saved = router.state.sessions[callSessionId];
         if (!saved || saved.ended) return { error: 'No available session selected. Ask the caller to choose one.' };
-        const live = await codex.status(callSessionId).catch(() => null);
+        const live = await claude.status(callSessionId).catch(() => null);
         return { chat: live?.name ?? saved.title ?? callSessionId, workspace: saved.cwd, summary: saved.summary,
           liveStatus: live?.status ?? 'unavailable', pendingQuestion: callSessionId === grant.sessionId ? grant.question : undefined };
       },
@@ -544,20 +569,20 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       hangup: () => providers.hangup(grant.callSid),
     }));
   });
-  let ticking = false, lastDial = 0, lastApprovalCheck = 0, lastTyping = 0;
+  let ticking = false, lastDial = 0, lastTyping = 0;
   let lastUsageCheck = 0;
   async function checkUsageLimits() {
     if (!claw.connected || Date.now() - lastUsageCheck < 10_000) return;
     lastUsageCheck = Date.now();
     for (const session of Object.values(router.state.sessions)) {
       if (session.ended || !session.transcript || Date.now() - session.updatedAt > 24 * 60 * 60_000) continue;
-      const file = rolloutPath(session.transcript, session.id);
+      const file = transcriptPath(session.transcript, session.id);
       if (!file) continue;
       const turn = await latestUsageLimit(file, startedAt).catch(() => undefined);
       if (!turn || router.state.sessions[session.id]?.alertedUsageTurn === turn) continue;
       router.state.sessions[session.id].alertedUsageTurn = turn;
       router.save();
-      await sendFromSession(session.id, 'Codex hit its usage limit while working on a task. That task is paused.')
+      await sendFromSession(session.id, 'Claude Code hit its usage limit while working on a task. That task is paused.')
         .catch(() => console.warn('[Claw] Usage limit alert delivery failed'));
     }
   }
@@ -575,30 +600,6 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         updateTyping();
         for (const id of Object.keys(router.state.sessions)) flushDone(id);
       }
-      if (approvalChecks.size && Date.now() - lastApprovalCheck >= 3000) {
-        lastApprovalCheck = Date.now();
-        await Promise.all([...approvalChecks].map(async ([id, check]) => {
-          if (Date.now() >= check.expiry || router.state.sessions[id]?.ended) { approvalChecks.delete(id); return; }
-          const keys = await codex.approvals(id);
-          if (approvalChecks.get(id) !== check || router.state.sessions[id]?.ended) return;
-          if (keys === undefined && check.requestKey && !check.confirmed) {
-            approvalChecks.delete(id);
-            createEvent({
-              sessionId: id, key: `desktop-approval:hook:${check.requestKey}`, kind: 'approval',
-              question: 'Codex requested permission. Check the chat for the pending prompt.',
-            });
-            return;
-          }
-          if (!keys?.length) return;
-          check.confirmed = true;
-          for (const key of keys) {
-            if (Object.values(router.state.events).some(e => e.sessionId === id && e.key === key)) continue;
-            const command = await codex.approvalDetails(id, key);
-            if (router.state.sessions[id]?.ended) return;
-            createEvent({ sessionId: id, key, kind: 'approval', question: command ?? 'Codex is waiting for your approval.' }, command);
-          }
-        }));
-      }
       for (const e of router.due()) {
         if (Date.now() - lastDial < 60000) break;
         if (!router.claim(e.id)) continue;
@@ -611,7 +612,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         } catch { e.error = 'Call failed or its outcome is uncertain; no automatic retry'; router.save(); }
       }
     } finally { ticking = false; }
-    void checkUsageLimits().catch(() => console.warn('[Claw] Could not check Codex usage limits'));
+    void checkUsageLimits().catch(() => console.warn('[Claw] Could not check Claude Code usage limits'));
   };
   return { server, tick, startText: () => claw.start(), close: () => {
     if (typing) claw.typing(false);

@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { z } from 'zod';
 import type { ClawReaction } from './claw.js';
-import type { SessionChoice } from './codex-client.js';
+import type { SessionChoice } from './claude-client.js';
 
 const session = z.object({ id: z.string(), cwd: z.string(), updatedAt: z.number(), summary: z.string(), ended: z.boolean(),
   transcript: z.string().optional(), alertedUsageTurn: z.string().optional(), title: z.string().optional(),
@@ -84,7 +84,7 @@ export class Router {
     if (!this.state.sessions[sessionId] || this.state.sessions[sessionId].ended) throw new Error('Unknown or ended session');
     const previous = Object.values(this.state.events).find(e => e.sessionId === sessionId && e.key === key);
     if (previous) return { event: previous, fresh: false };
-    if (!(kind === 'approval' && key.startsWith('desktop-approval:'))) this.cancel(sessionId);
+    if (!(kind === 'approval' && key.startsWith('permission:'))) this.cancel(sessionId);
     const e: BridgeEvent = { id: randomUUID(), sessionId, key, question, kind, createdAt: now, dueAt: now + delay * 1000, emergencyCall,
       acknowledged: false, cancelled: false, reply: null, decision: null, callAttempted: false, callSid: null, error: null, ackToken: randomBytes(32).toString('hex') };
     this.state.events[e.id] = e;
@@ -137,7 +137,7 @@ export class Router {
         && Date.now() - e.createdAt < questionLifetimeMs && (e.clawSentAt || e.clawMessageId)).map(e => e.sessionId));
       if (waiting.size > 1) return;
     }
-    const e = events.reverse().find(e => e.kind !== 'stop' && !e.key.startsWith('desktop-approval:') && (message.replyTo ? message.replyTo.messageId === e.clawMessageId
+    const e = events.reverse().find(e => e.kind !== 'stop' && !e.key.startsWith('permission:') && (message.replyTo ? message.replyTo.messageId === e.clawMessageId
       : reference ? reference.toLowerCase() === e.id.slice(0, 8)
       : !e.cancelled && !e.acknowledged && e.reply === null && (!targetId || e.sessionId === targetId)));
     const sent = message.sentAt ? Date.parse(message.sentAt) : undefined;

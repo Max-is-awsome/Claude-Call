@@ -7,4 +7,4 @@ data/
 logs/
 *.backup-*
 hooks.generated.json
-com.user.codex-voice-bridge.plist
+com.user.claude-call.plist
