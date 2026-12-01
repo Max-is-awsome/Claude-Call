@@ -6,6 +6,9 @@ It's a port of [Codex Call](https://github.com/Max-is-awsome/Codex-Call). The ph
 
 ## Install
 
+> [!WARNING]
+> **The easy installer has not been tested on a real install.** This covers both the double-click download and the one-line Terminal command. Only a practice run with activation switched off has been done, never a fresh Mac. If it fails, use the [manual setup](#tunnel-and-activation).
+
 **Before you start:** a Mac with the Claude app (or Claude Code CLI) installed and signed in, and accounts with SignalWire, OpenAI, ngrok, and Claw Messenger. If this or another Mac has run Codex Call, [turn it off](#turn-off-codex-call-first) first.
 
 1. [Download Claude Call](https://github.com/Max-is-awsome/Claude-Call/archive/refs/heads/main.zip) and open the zip.
