@@ -15,6 +15,7 @@ export type VoiceActions = {
   changeSettings?: (settings: z.infer<typeof voiceSettings>) => Promise<unknown>;
   sessions?: () => Promise<unknown>;
   switchSession?: (reference: string, id: string, workspace?: string) => Promise<{ switched: boolean; title?: string }>;
+  newSession?: () => Promise<{ created: boolean; id?: string; title?: string; message?: string }>;
   status: () => Promise<unknown>;
   submit: (reply: string) => Promise<unknown>;
   queue: (text: string, id: string) => Promise<unknown>;
@@ -249,6 +250,11 @@ export function bridgeVoice(phone: WebSocket, config: Config, context: VoiceCont
               description: 'When the caller explicitly asks to change the Claude model or effort level, change the settings of the session selected on this call for the next turn started from the phone. This is different from switching chats or changing the phone voice. For “switch to Opus 5.5 with high effort,” send model “opus 5.5” and effort “high” together. Model families are fable, opus, sonnet, and haiku. Normalize spoken model versions, such as six point two to 6.2. Maximum means max. Only include explicitly requested settings. Ask for clarification if unsure. Confirm only when the tool succeeds.',
               parameters: { type: 'object', properties: { model: { type: 'string' }, effort: { type: 'string', enum: Object.keys(effortLevels) } }, additionalProperties: false },
             }] : []),
+            ...(actions.newSession ? [{
+              type: 'function', name: 'new_session',
+              description: 'Open a new Claude Code chat on the Mac and switch this call to it. Use only when the caller explicitly asks for a new chat or session. Opening takes up to 30 seconds, so first tell the caller you are opening it. After it succeeds, confirmed instructions go to the new chat, and it also becomes the chat their iMessages go to.',
+              parameters: { type: 'object', properties: {}, additionalProperties: false },
+            }] : []),
             ...(actions.sessions && actions.switchSession ? [
               { type: 'function', name: 'list_sessions', description: 'List Claude Code session titles and IDs. Use this whenever the caller asks to list or switch sessions. Ask which one if their reference matches multiple sessions.', parameters: { type: 'object', properties: {}, additionalProperties: false } },
               { type: 'function', name: 'switch_session', description: 'Switch this call only. Use only after the caller explicitly asks and you identify one session from list_sessions. Pass its exact title and ID. If titles match, first ask the caller to clarify which workspace, then pass its exact workspace path as well. After switching, fetch status if needed. The original call question stays with its original session.', parameters: { type: 'object', properties: { title: { type: 'string' }, id: { type: 'string' }, workspace: { type: 'string' } }, required: ['title', 'id'], additionalProperties: false } },
@@ -295,6 +301,17 @@ export function bridgeVoice(phone: WebSocket, config: Config, context: VoiceCont
                 }
                 else if (e.name === 'change_settings' && actions.changeSettings) result = await actions.changeSettings(voiceSettings.parse(args));
                 else if (e.name === 'list_sessions' && actions.sessions) result = await actions.sessions();
+                else if (e.name === 'new_session' && actions.newSession) {
+                  const created = await actions.newSession();
+                  if (created.created) {
+                    switchedAway = created.id !== context.sessionId;
+                    for (const item of itemsBeforeCallerTurn) {
+                      if (conversationItems.has(item)) removeItem(item);
+                    }
+                    itemsBeforeCallerTurn = [];
+                  }
+                  result = created;
+                }
                 else if (e.name === 'switch_session' && actions.switchSession) {
                   const target = z.object({ title: z.string().trim().min(1).max(100), id: z.string().uuid(), workspace: z.string().max(4096).optional() }).strict().parse(args);
                   const change = await actions.switchSession(target.title, target.id, target.workspace);

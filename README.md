@@ -123,9 +123,9 @@ The daemon owns a private, atomically written state file. Hooks and the MCP serv
 - `/usage` shows how much of your five-hour and weekly Claude limits you've used. The numbers come from Claude Code's status line, so they update after each reply in any chat (claude.ai Pro, Max, and Ultra plans only).
 - `/model <name>` and `/effort low|medium|high|extra high|max` change the selected Terminal chat's model or effort. Claude Call types the command into that chat's Terminal window, as if you typed it (the window doesn't need to be in front, and macOS asks once to let Claude Call control Terminal). If Claude is in the middle of a turn, it types the command once the turn ends. Models are a family (`fable`, `opus`, `sonnet`, `haiku`), a family and version (`opus 5.5`), or a full ID.
 
-On a call, say things like "switch to Opus 5.5 with high effort," "list my sessions," "what's the status?" or "how much usage do I have left?"
+On a call, say things like "open a new chat," "switch to Opus 5.5 with high effort," "list my sessions," "what's the status?" or "how much usage do I have left?"
 
-Inbound calls start in the chat you last chose with `/sessions`. Outbound calls start in the chat that asked the question. Switching chats on a call doesn't change iMessage routing. The bridge checks SignalWire's webhook signature and the caller ID.
+Inbound calls start in the chat you last chose with `/sessions`. Outbound calls start in the chat that asked the question. A new chat opened on a call becomes the chat for that call and for your iMessages. Switching chats on a call doesn't change iMessage routing. The bridge checks SignalWire's webhook signature and the caller ID.
 
 The Mac must stay awake and online. Restarting the bridge keeps event state and dial attempts but doesn't resume live calls. Calls are limited to five minutes, and outbound attempts are at least a minute apart. Event history and delivered instructions are kept for seven days; undelivered instructions are kept for review.
 

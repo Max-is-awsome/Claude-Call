@@ -424,6 +424,7 @@ test('a caller correction clears playback and keeps speech after "wait" in the s
       status: button, submit: button, queue: button, hangup: button,
       changeSettings: async settings => { settingsCalls.push(settings); return { applied: true }; },
       usage: async () => ({ fiveHourPercentLeft: 66, weeklyPercentLeft: 50 }),
+      newSession: async () => ({ created: true, id: '11111111-1111-4111-8111-111111111111', title: 'New chat' }),
     },
     url => (url.hostname === 'api.deepgram.com' ? flux : ai) as unknown as WebSocket);
   try {
@@ -458,6 +459,9 @@ test('a caller correction clears playback and keeps speech after "wait" in the s
     await Promise.resolve();
     assert.deepEqual(settingsCalls, [{ model: 'opus 5.5', effort: 'high' }]);
     assert.deepEqual(JSON.parse(ai.sent.at(-1).item.output), { fiveHourPercentLeft: 66, weeklyPercentLeft: 50 });
+    ai.receive({ type: 'response.function_call_arguments.done', name: 'new_session', call_id: 'new', arguments: '{}' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(JSON.parse(ai.sent.find(event => event.item?.call_id === 'new').item.output), { created: true, id: '11111111-1111-4111-8111-111111111111', title: 'New chat' });
   } finally { phone.receive({ event: 'stop' }); }
 });
 

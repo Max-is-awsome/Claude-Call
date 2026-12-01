@@ -87,6 +87,13 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     }
     if (changed) router.save();
   };
+  /** Opens a Terminal chat with Remote Control and waits until it connects to Claude Call. */
+  async function openNewChat(cwd: string) {
+    const pid = await claude.openChat(cwd).catch(() => undefined);
+    const session = pid ? await waitFor(() => { const found = sessionForPid(pid); return found && liveChannel(found.id) ? found : undefined; }, 30_000) : undefined;
+    if (session) markTerminal();
+    return session;
+  }
   async function liveSessions(): Promise<SessionChoice[]> {
     const live = new Map<string, SessionChoice>();
     for (const conn of channels) {
@@ -166,11 +173,8 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       } else if (start) {
         // Claim the incoming message first so a retried text doesn't open a second chat.
         remember();
-        const cwd = router.textTarget()?.cwd || homedir();
-        const pid = await claude.openChat(cwd).catch(() => undefined);
-        const session = pid ? await waitFor(() => { const found = sessionForPid(pid); return found && liveChannel(found.id) ? found : undefined; }, 30_000) : undefined;
+        const session = await openNewChat(router.textTarget()?.cwd || homedir());
         if (!session) { await claw.send('I opened a new chat on the Mac but couldn’t confirm it connected. Check /sessions in a moment.'); return; }
-        markTerminal();
         router.select({ id: session.id, cwd: session.cwd, title: 'New chat' });
         sessionSwitch++;
         await claw.send('New Claude Code chat opened and selected. It’s also in your Claude apps. Send your first message whenever you’re ready.');
@@ -681,6 +685,14 @@ export function createBridge(c: Config, router: Router, providers = new Provider
           return { model: match?.displayName, effort, applies: 'now' };
         }
         return { error: 'That chat is not open in Terminal on the Mac, so its settings cannot be changed from the phone.' };
+      },
+      newSession: async () => {
+        const session = await openNewChat(router.state.sessions[callSessionId]?.cwd || router.textTarget()?.cwd || homedir());
+        if (!session) return { created: false, message: 'The new chat did not connect. Tell the caller to try again or text /session new.' };
+        router.select({ id: session.id, cwd: session.cwd, title: 'New chat' });
+        sessionSwitch++;
+        callSessionId = session.id;
+        return { created: true, id: session.id, title: 'New chat', message: 'Opened and selected for this call and for iMessage. It gets a name after its first reply.' };
       },
       sessions: async () => (await liveSessions()).map(({id, title, cwd}) => ({ id, title, workspace: cwd, selected: id === callSessionId })),
       switchSession: async (query, id, workspace) => {
