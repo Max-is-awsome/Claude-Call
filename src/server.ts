@@ -100,7 +100,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     pendingCommands.delete(id);
     void (async () => {
       for (const { command, label, pid, quiet } of commands) {
-        const typed = await typeCommand(pid, command);
+        const typed = command === '/rename' ? Boolean(await claude.autoName(pid).catch(() => undefined)) : await typeCommand(pid, command);
         if (!typed && !quiet && claw.connected) await claw.send(`I couldn’t switch the chat (${label.toLowerCase()}). Type ${command} in it on your Mac.`).catch(() => {});
       }
     })();

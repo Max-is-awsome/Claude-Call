@@ -19,7 +19,7 @@ import { bridgeVoice, isPlaybackEcho, streamSpeech, waitForCallerTurn } from '..
 import { openFlux } from '../src/deepgram-flux.js';
 import { latestUsageLimit, transcriptPath } from '../src/usage-limit.js';
 import { Claw, parseClawMessage, parseClawReaction, type ClawMessage, type ClawReaction } from '../src/claw.js';
-import { ClaudeClient, answerFor, describeTranscript, findClaudeBin, lastAssistantText, launchedAsChannel, matchModel } from '../src/claude-client.js';
+import { ClaudeClient, answerFor, plainName, describeTranscript, findClaudeBin, lastAssistantText, launchedAsChannel, matchModel } from '../src/claude-client.js';
 import { reviewableRequest } from '../src/server.js';
 
 const config: Config = {
@@ -112,6 +112,9 @@ test('Terminal chats find the claude program and answer their startup questions'
   assert.equal(answerFor('  WARNING: Loading development channels\n\n  ❯ 1. I am using this for local development\n    2. Exit\n\n  Enter to confirm · Esc to cancel'), 'enter');
   assert.equal(answerFor('  Try the new fullscreen renderer?\n\n  ❯ 1. Yes, try it\n    2. Not now\n\n  Enter to confirm · Esc to cancel'), 'down-enter');
   assert.equal(answerFor('  Claude in Chrome extension detected\n\n  ❯ No, keep browser tools off\n    Yes, use my browser\n\n  Enter to confirm · Esc to keep browser tools off'), 'enter');
+  assert.equal(plainName('documents-folder-model-setup'), 'Documents folder model setup');
+  assert.equal(plainName('fix_login bug'), 'Fix login bug');
+  assert.equal(plainName('-'), undefined);
   assert.equal(answerFor(' Switch model?\n Your next response will be slower\n ❯ 1. Yes, switch to Sonnet 5.5\n   2. No, go back\n\n Enter to confirm · Esc to cancel'), 'enter');
   assert.equal(answerFor('  /remote-control is active · Continue here, on your phone, or at https://claude.ai/code'), undefined);
   assert.equal(answerFor('  Something new?\n  ❯ 1. Delete everything\n  Enter to confirm'), undefined);
@@ -182,6 +185,7 @@ test('the session menu lists live chats, keeps its numbering, and texts go strai
   const typed: unknown[][] = [];
   claude.typeInto = async (pid, line) => { typed.push([pid, line]); return pid !== 9999; };
   claude.named = async () => false;
+  claude.autoName = async pid => { typed.push([pid, '/rename']); return 'Second chat work'; };
   let receive: (message: ClawMessage) => void;
   let react: (reaction: ClawReaction) => void;
   class Messenger extends Claw {

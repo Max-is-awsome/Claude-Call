@@ -152,6 +152,14 @@ export function answerFor(screen: string): 'enter' | 'down-enter' | undefined {
   if (tail.includes('Claude in Chrome extension detected') && /❯\s*No, keep browser tools off/.test(tail)) return 'enter';
 }
 
+/** Turns Claude Code's generated name ("documents-folder-model-setup") into plain English ("Documents folder model setup"). */
+export function plainName(generated: string) {
+  const words = generated.trim().split(/[-_\s]+/).filter(Boolean);
+  if (!words.length) return;
+  const name = words.join(' ');
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
 export class ClaudeClient {
   constructor(
     private bin = findClaudeBin(),
@@ -213,6 +221,23 @@ end run`, [command]).catch(() => '');
     const processes = execFileSync('/bin/ps', ['-t', tty.slice('/dev/'.length), '-o', 'pid=,args='], { encoding: 'utf8' });
     const line = processes.split('\n').find(row => row.includes('server:voice_bridge'));
     return line ? Number(line.trim().split(/\s+/)[0]) : undefined;
+  }
+  /**
+   * Names the chat in plain English: Claude Code picks a descriptive name with /rename, then the name is
+   * retyped without dashes. Returns the name, or undefined if the chat couldn't be renamed.
+   */
+  async autoName(pid: number) {
+    const tty = this.ttyOf(pid);
+    const renames = async () => [...(await this.screen(tty!).catch(() => '')).matchAll(/Session renamed to: (.+?)\s*$/gm)].map(match => match[1]);
+    const before = tty ? (await renames()).length : 0;
+    if (!tty || !await this.keys(tty, '/rename')) return;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      const seen = await renames();
+      const generated = seen.length > before ? seen.at(-1) : undefined;
+      const name = generated ? plainName(generated) : undefined;
+      if (name) return name === generated || await this.keys(tty, `/rename ${name}`) ? name : undefined;
+    }
   }
   async hasTranscript(id: string) { return uuid.test(id) && !!(await this.transcriptFor(id)); }
   private async transcriptFor(id: string) {
