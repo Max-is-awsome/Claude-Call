@@ -186,6 +186,8 @@ test('the session menu lists live chats, keeps its numbering, and texts go strai
   const claude = new ClaudeClient();
   const deliveries: string[][] = [], texts: string[] = [];
   claude.deliverText = async (id, text) => { deliveries.push([id, text]); return {}; };
+  const typed: unknown[][] = [];
+  claude.typeInto = async (pid, line) => { typed.push([pid, line]); return pid !== 9999; };
   let receive: (message: ClawMessage) => void;
   let react: (reaction: ClawReaction) => void;
   class Messenger extends Claw {
@@ -232,10 +234,19 @@ test('the session menu lists live chats, keeps its numbering, and texts go strai
     assert.equal(texts.at(-1), 'Switched to Second chat.');
     assert.equal(new Router(join(dir, 'state.json')).selected()?.id, 'second');
 
+    // Live chats change settings by having the command typed into their Terminal tab.
     await send('/model opus 5.5', 'model-selection');
-    assert.match(texts.at(-1)!, /doesn’t let other apps change a running chat’s model\. Type \/model opus 5\.5 in that chat/);
+    await send('/model opus 5.5', 'model-selection');
+    assert.deepEqual(typed, [[5002, '/model claude-opus-5-5']]);
+    assert.equal(texts.at(-1), 'Model set to Opus 5.5.');
+    await send('/effort extra high', 'effort-xhigh');
+    assert.deepEqual(typed.at(-1), [5002, '/effort xhigh']);
+    assert.equal(texts.at(-1), 'Effort set to extra high.');
     await send('/effort ultra', 'effort-ultra');
     assert.equal(texts.at(-1), 'Use /effort followed by low, medium, high, extra high, or max.');
+    await send('/model gpt 6', 'model-unknown');
+    assert.match(texts.at(-1)!, /couldn’t match that model name/);
+    assert.equal(typed.length, 2);
 
     await send('2', 'ordinary-number');
     assert.deepEqual(second.received, [{ type: 'push', content: '2', meta: { message_id: 'claw_ordinary_number' } }]);
@@ -251,6 +262,15 @@ test('the session menu lists live chats, keeps its numbering, and texts go strai
     assert.equal(second.received.length, 1);
     assert.deepEqual(router.pending('second').map(i => i.text), ['Also run the tests']);
     assert.equal(texts.length, before);
+    // A settings change during a turn waits until the turn ends, then is typed in.
+    await send('/effort low', 'effort-while-busy');
+    assert.equal(texts.at(-1), 'Effort set to low once the current turn finishes.');
+    assert.equal(typed.length, 2);
+    await fetch(`http://127.0.0.1:${port}/internal/turn-text`, { method: 'POST',
+      headers: { Authorization: `Bearer ${config.BRIDGE_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'second', final: 'Done with 2.' }) });
+    await new Promise(resolve => setTimeout(resolve, 600));
+    assert.deepEqual(typed.at(-1), [5002, '/effort low']);
 
     const event = router.create('first', 'permission:7', 'npm test', 'approval', 60).event;
     event.approvalCommand = 'npm test';

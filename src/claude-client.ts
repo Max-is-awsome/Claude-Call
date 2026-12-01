@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { open, readdir, stat } from 'node:fs/promises';
@@ -120,6 +120,31 @@ export class ClaudeClient {
     renameSync(`${this.settingsPath}.tmp`, this.settingsPath);
   }
   busy(id: string) { return this.running.has(id); }
+  /**
+   * Types a line into the Terminal.app tab running the given Claude Code process, as if the user typed it
+   * and pressed Return. The tab doesn't need to be in front. Returns false when no Terminal tab owns it.
+   */
+  async typeInto(pid: number, line: string) {
+    const tty = execFileSync('/bin/ps', ['-o', 'tty=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+    if (!/^ttys\d+$/.test(tty)) return false;
+    const script = `on run argv
+  if application "Terminal" is not running then return "missing"
+  tell application "Terminal"
+    repeat with w in windows
+      repeat with t in tabs of w
+        if tty of t is (item 1 of argv) then
+          do script (item 2 of argv) in t
+          return "typed"
+        end if
+      end repeat
+    end repeat
+  end tell
+  return "missing"
+end run`;
+    const result = await new Promise<string>((done, fail) => execFile('/usr/bin/osascript', ['-e', script, `/dev/${tty}`, line],
+      { timeout: 10_000 }, (error, stdout) => error ? fail(error) : done(stdout.trim())));
+    return result === 'typed';
+  }
   async hasTranscript(id: string) { return uuid.test(id) && !!(await this.transcriptFor(id)); }
   private async transcripts() {
     const files: { file: string; mtime: number }[] = [];

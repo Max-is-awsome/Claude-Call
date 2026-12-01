@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { serverConfig, projectRoot, type Config } from './config.js';
 import { Router, questionLifetimeMs, type MirroredReply } from './session-router.js';
 import { Providers, equalSecret, validSignature, xml } from './providers.js';
-import { ClaudeClient, DeliveryError, describeTranscript, effortLevels, type SessionChoice } from './claude-client.js';
+import { ClaudeClient, DeliveryError, describeTranscript, effortLevels, matchModel, type SessionChoice } from './claude-client.js';
 import { bridgeVoice, type VoiceContext } from './voice-session.js';
 import { Claw, replyReactions, type ClawMessage, type ReplyReaction } from './claw.js';
 import { latestUsageLimit, transcriptPath } from './usage-limit.js';
@@ -75,6 +75,20 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     }
     return [...live.values()];
   }
+  const pendingCommands = new Map<string, { command: string; label: string; pid: number }[]>();
+  const typeCommand = (pid: number, command: string) => claude.typeInto(pid, command).catch(() => false);
+  // Settings changes asked for mid-turn are typed once the turn ends, so they don't land in the middle of work.
+  function flushCommands(id: string) {
+    const commands = pendingCommands.get(id);
+    if (!commands) return;
+    pendingCommands.delete(id);
+    void (async () => {
+      for (const { command, label, pid } of commands) {
+        const typed = await typeCommand(pid, command);
+        if (!typed && claw.connected) await claw.send(`I couldn’t switch the chat (${label.toLowerCase()}). Type ${command} in it on your Mac.`).catch(() => {});
+      }
+    })();
+  }
   const turnRunning = (id: string) => claude.busy(id) || (runningTurns.has(id) && Date.now() - (router.state.sessions[id]?.updatedAt ?? 0) < 600_000);
   let typing = false;
   const updateTyping = () => {
@@ -138,9 +152,21 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         remember();
         const selected = router.textTarget();
         if (!selected || selected.ended) { await claw.send('Choose a session with /sessions first.'); return; }
-        const knownEffort = Object.hasOwn(effortLevels, (effort?.[1] ?? '').trim().toLowerCase().replace(/\s+/g, ' '));
-        if (liveChannel(selected.id) && (!effort || knownEffort)) {
-          await claw.send(`Claude Code doesn’t let other apps change a running chat’s ${effort ? 'effort' : 'model'}. Type ${input} in that chat on your Mac.`);
+        const conn = liveChannel(selected.id);
+        if (conn) {
+          // A live chat changes settings the way a person would: by typing the slash command into it.
+          const level = (effort?.[1] ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+          const match = model ? matchModel(model[1] ?? '') : undefined;
+          if (effort && !Object.hasOwn(effortLevels, level)) { await claw.send('Use /effort followed by low, medium, high, extra high, or max.'); return; }
+          if (model && !match) { await claw.send('I couldn’t match that model name. Try fable, opus, sonnet, or haiku, with an optional version.'); return; }
+          const command = effort ? `/effort ${effortLevels[level as keyof typeof effortLevels]}` : `/model ${match!.model}`;
+          const label = effort ? `Effort set to ${level}` : `Model set to ${match!.displayName}`;
+          if (turnRunning(selected.id)) {
+            pendingCommands.set(selected.id, [...(pendingCommands.get(selected.id) ?? []), { command, label, pid: conn.pid }]);
+            await claw.send(`${label} once the current turn finishes.`);
+            return;
+          }
+          await claw.send(await typeCommand(conn.pid, command) ? `${label}.` : `I couldn’t find that chat’s Terminal window. Type ${command} in it on your Mac.`);
           return;
         }
         if (effort) {
@@ -308,7 +334,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       : clear ? undefined : activeTurns.get(id));
     if (turnId) activeTurns.set(id, turnId);
     if (started) runningTurns.set(id, Date.now());
-    if (final !== undefined || clear) runningTurns.delete(id);
+    if (final !== undefined || clear) { runningTurns.delete(id); setTimeout(() => flushCommands(id), 500).unref(); }
     const session = router.state.sessions[id];
     if (session && turnId && prompt && router.state.instructions.some(item => item.remote && item.sessionId === id
       && !item.delivered && item.uncertain && item.text === prompt.trim())) {
@@ -623,7 +649,18 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         if (!router.state.sessions[id] || router.state.sessions[id].ended) {
           return { error: 'Choose an available Claude Code session first.' };
         }
-        if (liveChannel(id)) return { error: 'Claude Code does not let other apps change a running chat’s model or effort. Tell the caller to type /model or /effort in that chat on the Mac.' };
+        const conn = liveChannel(id);
+        if (conn) {
+          const match = model ? matchModel(model) : undefined;
+          if (model && !match) return { error: 'No model matched. Ask the caller for fable, opus, sonnet, or haiku, with an optional version.' };
+          const commands = [...(match ? [`/model ${match.model}`] : []), ...(effort ? [`/effort ${effortLevels[effort]}`] : [])];
+          if (turnRunning(id)) {
+            pendingCommands.set(id, [...(pendingCommands.get(id) ?? []), ...commands.map(command => ({ command, label: 'Settings change', pid: conn.pid }))]);
+            return { model: match?.displayName, effort, applies: 'when the current turn finishes' };
+          }
+          for (const command of commands) if (!await typeCommand(conn.pid, command)) return { error: 'The chat’s Terminal window was not found. Tell the caller to change it on the Mac.' };
+          return { model: match?.displayName, effort, applies: 'now' };
+        }
         const value = effort ? effortLevels[effort] : undefined;
         if (model) {
           const name = await claude.setModel(id, model, value);

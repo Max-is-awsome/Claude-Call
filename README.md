@@ -113,9 +113,9 @@ The daemon owns a private, atomically written state file. Hooks and the MCP serv
 - `/sessions` (or `/session`) lists chats. Reply with a number or `cancel`.
 - `/session new` creates a chat in the current chat's workspace and selects it. Claude Code creates the transcript when your first message arrives.
 - `/usage` shows how much of your five-hour and weekly Claude limits you've used. The numbers come from Claude Code's status line, so they update after each reply in any chat (claude.ai Pro, Max, and Ultra plans only).
-- `/model <name>` and `/effort low|medium|high|extra high|max` apply to chats the bridge runs in the background. Claude Code doesn't let other programs change a live chat's model or effort, so for a live chat the bridge tells you to type `/model` or `/effort` in it. Models are a family (`fable`, `opus`, `sonnet`, `haiku`), a family and version (`opus 5.5`), or a full ID.
+- `/model <name>` and `/effort low|medium|high|extra high|max` change the selected chat's model or effort. For a live chat in Terminal, Claude Call types the command into that chat's Terminal tab, as if you typed it (the window doesn't need to be in front, and macOS asks once to let Claude Call control Terminal). If Claude is in the middle of a turn, it types the command once the turn ends. For chats the bridge runs in the background, the setting applies to their next turn. Models are a family (`fable`, `opus`, `sonnet`, `haiku`), a family and version (`opus 5.5`), or a full ID.
 
-On a call, say things like "list my sessions," "what's the status?" or "how much usage do I have left?"
+On a call, say things like "switch to Opus 5.5 with high effort," "list my sessions," "what's the status?" or "how much usage do I have left?"
 
 Inbound calls start in the chat you last chose with `/sessions`. Outbound calls start in the chat that asked the question. Switching chats on a call doesn't change iMessage routing. The bridge checks SignalWire's webhook signature and the caller ID.
 
