@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { localRequest } from './config.js';
 import { lastAssistantText } from './claude-client.js';
 
@@ -17,20 +16,6 @@ export function ancestorPids(table?: string) {
     for (let pid = rows.get(process.pid) ?? process.ppid; pid > 1 && pids.length < 8 && !pids.includes(pid); pid = rows.get(pid) ?? 0) pids.push(pid);
     return pids;
   } catch { return [process.ppid]; }
-}
-
-/** Waits for an iMessage decision on a permission request. Returns undefined when nobody answered in time. */
-export async function awaitPermission(body: Record<string, unknown>, signal?: AbortSignal) {
-  const { id, waitSeconds } = await localRequest('/permission', body);
-  const deadline = Date.now() + waitSeconds * 1000;
-  while (Date.now() < deadline) {
-    signal?.throwIfAborted();
-    const e = await localRequest(`/events/${id}`);
-    if (e.decision === 'allow' || e.decision === 'deny') return e.decision as 'allow' | 'deny';
-    if (e.cancelled) break;
-    await sleep(1000, undefined, signal ? { signal } : undefined);
-  }
-  await localRequest('/permission/expire', { id }).catch(() => {});
 }
 
 export async function handleHook(payload: Record<string, any>) {

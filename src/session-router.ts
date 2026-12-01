@@ -9,7 +9,7 @@ const session = z.object({ id: z.string(), cwd: z.string(), updatedAt: z.number(
   transcript: z.string().optional(), alertedUsageTurn: z.string().optional(), title: z.string().optional(),
   completionTiming: z.object({ turnId: z.string(), startedAt: z.number() }).optional(),
   notifiedDoneTurn: z.string().optional(), pendingDoneTurn: z.string().optional(), remoteTurn: z.string().optional(),
-  pids: z.array(z.number()).optional(),
+  pids: z.array(z.number()).optional(), terminal: z.boolean().optional(),
 });
 const event = z.object({
   id: z.string(), sessionId: z.string(), key: z.string(), question: z.string(),

@@ -1,10 +1,8 @@
-import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { once } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, readdirSync } from 'node:fs';
 import { open, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { basename, join } from 'node:path';
 
 export type SessionChoice = { id: string; title: string; cwd: string };
 export const effortLevels = { low: 'low', medium: 'medium', high: 'high', 'extra high': 'xhigh', max: 'max' } as const;
@@ -43,7 +41,6 @@ export class DeliveryError extends Error {
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-type Settings = Record<string, { model?: string; effort?: string }>;
 
 function promptText(content: unknown): string | undefined {
   if (typeof content === 'string') return content;
@@ -103,126 +100,119 @@ export async function lastAssistantText(file: string) {
   }
 }
 
-export class ClaudeClient {
-  private running = new Map<string, ChildProcess>();
-  private settings: Settings = {};
-  constructor(
-    private bin = process.env.CLAUDE_BIN || 'claude',
-    private projects = join(claudeHome(), 'projects'),
-    private settingsPath?: string,
-  ) {
-    if (settingsPath) try { this.settings = JSON.parse(readFileSync(settingsPath, 'utf8')); } catch {}
+const compareVersions = (a: string, b: string) => {
+  const x = a.split('.').map(Number), y = b.split('.').map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) - (y[i] ?? 0);
+  return 0;
+};
+/** The claude CLI: CLAUDE_BIN, then the PATH, then the newest copy the Claude desktop app keeps. */
+export function findClaudeBin(configured = process.env.CLAUDE_BIN, appDir = join(homedir(), 'Library/Application Support/Claude/claude-code')) {
+  if (configured && configured !== 'claude' && existsSync(configured)) return configured;
+  try {
+    const found = execFileSync('/bin/sh', ['-lc', 'command -v claude'], { encoding: 'utf8' }).trim();
+    if (found) return found;
+  } catch {}
+  const versions = (() => { try { return readdirSync(appDir); } catch { return []; } })()
+    .filter(version => /^\d+(?:\.\d+)+$/.test(version)).sort(compareVersions).reverse();
+  for (const version of versions) {
+    for (const build of readdirSync(join(appDir, version))) {
+      const bin = join(appDir, version, build, 'claude.app/Contents/MacOS/claude');
+      if (existsSync(bin)) return bin;
+    }
   }
-  private saveSettings() {
-    if (!this.settingsPath) return;
-    mkdirSync(dirname(this.settingsPath), { recursive: true, mode: 0o700 });
-    writeFileSync(`${this.settingsPath}.tmp`, JSON.stringify(this.settings), { mode: 0o600 });
-    renameSync(`${this.settingsPath}.tmp`, this.settingsPath);
-  }
-  busy(id: string) { return this.running.has(id); }
-  /**
-   * Types a line into the Terminal.app tab running the given Claude Code process, as if the user typed it
-   * and pressed Return. The tab doesn't need to be in front. Returns false when no Terminal tab owns it.
-   */
-  async typeInto(pid: number, line: string) {
-    const tty = execFileSync('/bin/ps', ['-o', 'tty=', '-p', String(pid)], { encoding: 'utf8' }).trim();
-    if (!/^ttys\d+$/.test(tty)) return false;
-    const script = `on run argv
+  return 'claude';
+}
+
+const osascript = (script: string, args: string[]) => new Promise<string>((done, fail) =>
+  execFile('/usr/bin/osascript', ['-e', script, ...args], { timeout: 15_000 }, (error, stdout) => error ? fail(error) : done(stdout.trim())));
+const inTab = (body: string) => `on run argv
   if application "Terminal" is not running then return "missing"
   tell application "Terminal"
-    repeat with w in windows
-      repeat with t in tabs of w
-        if tty of t is (item 1 of argv) then
-          do script (item 2 of argv) in t
-          return "typed"
+    repeat with i from 1 to count of windows
+      repeat with j from 1 to count of tabs of window i
+        if (tty of tab j of window i) is (item 1 of argv) then
+          set t to tab j of window i
+          ${body}
         end if
       end repeat
     end repeat
   end tell
   return "missing"
 end run`;
-    const result = await new Promise<string>((done, fail) => execFile('/usr/bin/osascript', ['-e', script, `/dev/${tty}`, line],
-      { timeout: 10_000 }, (error, stdout) => error ? fail(error) : done(stdout.trim())));
-    return result === 'typed';
+const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+
+/** Startup questions Claude Code asks in a new Terminal chat, and the keys that answer them. */
+export function answerFor(screen: string): 'enter' | 'down-enter' | undefined {
+  const tail = screen.slice(-1500);
+  if (!tail.includes('Enter to confirm')) return;
+  if (tail.includes('Yes, I trust this folder') && /❯\s*No, exit/.test(tail)) return 'down-enter';
+  if (tail.includes('I am using this for local development') && /❯\s*1\. I am using this/.test(tail)) return 'enter';
+  if (tail.includes('Try the new fullscreen renderer') && /❯\s*1\. Yes, try it/.test(tail)) return 'down-enter';
+  if (tail.includes('Claude in Chrome extension detected') && /❯\s*No, keep browser tools off/.test(tail)) return 'enter';
+}
+
+export class ClaudeClient {
+  constructor(
+    private bin = findClaudeBin(),
+    private projects = join(claudeHome(), 'projects'),
+  ) {}
+  private ttyOf(pid: number) {
+    try {
+      const tty = execFileSync('/bin/ps', ['-o', 'tty=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+      return /^ttys\d+$/.test(tty) ? `/dev/${tty}` : undefined;
+    } catch {}
+  }
+  /** Sends keys to a Terminal tab as if typed. Plain text is followed by Return. */
+  private async keys(tty: string, keys: string) {
+    const text = keys === 'down-enter' ? '(ASCII character 27) & "[B"' : keys === 'enter' ? '""' : '(item 2 of argv)';
+    return (await osascript(inTab(`do script ${text} in t
+          return "typed"`), [tty, keys])) === 'typed';
+  }
+  private screen(tty: string) { return osascript(inTab('return history of t'), [tty]); }
+  /**
+   * Types a line into the Terminal tab running the given Claude Code process, as if the user typed it
+   * and pressed Return. The tab doesn't need to be in front. Returns false when no Terminal tab owns it.
+   */
+  async typeInto(pid: number, line: string) {
+    const tty = this.ttyOf(pid);
+    return tty ? this.keys(tty, line) : false;
+  }
+  /**
+   * Opens a Claude Code chat in a new Terminal tab with the voice_bridge channel and Remote Control on,
+   * answers its startup questions, and returns the Claude Code process ID.
+   */
+  async openChat(cwd: string, resumeId?: string): Promise<number | undefined> {
+    if (!existsSync(cwd) || (resumeId && !uuid.test(resumeId))) return;
+    const command = `cd ${shellQuote(cwd)} && exec ${shellQuote(this.bin)} --remote-control --dangerously-load-development-channels server:voice_bridge${resumeId ? ` --resume ${resumeId}` : ''}`;
+    const tty = await osascript(`on run argv
+  tell application "Terminal"
+    set t to do script (item 1 of argv)
+    return tty of t
+  end tell
+end run`, [command]).catch(() => '');
+    if (!/^\/dev\/ttys\d+$/.test(tty)) return;
+    const answered = new Set<string>();
+    for (let attempt = 0; attempt < 45; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      const screen = await this.screen(tty).catch(() => '');
+      const answer = answerFor(screen);
+      const prompt = screen.slice(-1500).match(/trust this folder|local development|fullscreen renderer|Chrome extension detected/)?.[0];
+      if (answer && prompt && !answered.has(prompt)) { answered.add(prompt); await this.keys(tty, answer); continue; }
+      if (screen.includes('/remote-control is active') && !screen.slice(-1500).includes('Enter to confirm')) break;
+    }
+    const processes = execFileSync('/bin/ps', ['-t', tty.slice('/dev/'.length), '-o', 'pid=,args='], { encoding: 'utf8' });
+    const line = processes.split('\n').find(row => row.includes('server:voice_bridge'));
+    return line ? Number(line.trim().split(/\s+/)[0]) : undefined;
   }
   async hasTranscript(id: string) { return uuid.test(id) && !!(await this.transcriptFor(id)); }
-  private async transcripts() {
-    const files: { file: string; mtime: number }[] = [];
-    for (const project of await readdir(this.projects).catch(() => [])) {
-      const dir = join(this.projects, project);
-      for (const name of await readdir(dir).catch(() => [])) {
-        if (!name.endsWith('.jsonl') || !uuid.test(name.slice(0, -6))) continue;
-        const info = await stat(join(dir, name)).catch(() => undefined);
-        if (info?.isFile()) files.push({ file: join(dir, name), mtime: info.mtimeMs });
-      }
-    }
-    return files.sort((a, b) => b.mtime - a.mtime);
-  }
   private async transcriptFor(id: string) {
     for (const project of await readdir(this.projects).catch(() => [])) {
       const file = join(this.projects, project, `${id}.jsonl`);
       if (existsSync(file)) return file;
     }
   }
-  async sessions(limit = 30): Promise<SessionChoice[]> {
-    const sessions: SessionChoice[] = [];
-    for (const { file } of (await this.transcripts()).slice(0, limit * 2)) {
-      const choice = await describeTranscript(file).catch(() => undefined);
-      if (choice) sessions.push(choice);
-      if (sessions.length >= limit) break;
-    }
-    return sessions;
-  }
-  async status(id: string) {
+  async title(id: string) {
     const file = await this.transcriptFor(id);
-    const choice = file ? await describeTranscript(file).catch(() => undefined) : undefined;
-    return { name: choice?.title, status: this.running.has(id) ? 'running' : 'idle' };
-  }
-  /** A new session gets its ID now; Claude Code creates the transcript when the first message arrives. */
-  async startSession(cwd = homedir()): Promise<SessionChoice> {
-    return { id: randomUUID(), cwd, title: 'New session' };
-  }
-  async setModel(id: string, input: string, effort?: string) {
-    const match = matchModel(input);
-    if (!match) return;
-    this.settings[id] = { ...this.settings[id], model: match.model, ...(effort ? { effort } : {}) };
-    this.saveSettings();
-    return match.displayName;
-  }
-  async setEffort(id: string, effort: string) {
-    if (!Object.values(effortLevels).includes(effort as never)) return false;
-    this.settings[id] = { ...this.settings[id], effort };
-    this.saveSettings();
-    return true;
-  }
-  /**
-   * Runs one headless turn in the session. Hooks in that process report its prompt and final
-   * reply to the bridge, exactly as they do for interactive sessions.
-   */
-  async deliverText(id: string, text: string, _messageId: string, cwd?: string): Promise<{ turnId?: string; done?: Promise<number | null> }> {
-    if (!uuid.test(id)) throw new DeliveryError(false);
-    if (this.running.has(id)) throw new DeliveryError(false);
-    const transcript = await this.transcriptFor(id);
-    const workspace = transcript ? (await describeTranscript(transcript).catch(() => undefined))?.cwd ?? cwd : cwd;
-    if (!workspace || !existsSync(workspace)) throw new DeliveryError(false);
-    const { model, effort } = this.settings[id] ?? {};
-    const args = ['-p', ...(transcript ? ['--resume', id] : ['--session-id', id]), '--output-format', 'json',
-      ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
-      '--permission-prompt-tool', 'mcp__voice_bridge__permission_prompt'];
-    const child = spawn(this.bin, args, {
-      cwd: workspace, stdio: ['pipe', 'ignore', 'pipe'], detached: true,
-      env: { ...process.env, CLAUDE_CALL_HEADLESS: '1', CLAUDE_CALL_SESSION_ID: id },
-    });
-    let errors = '';
-    child.stderr?.on('data', chunk => { errors = (errors + chunk.toString()).slice(-2000); });
-    try { await once(child, 'spawn'); } catch { throw new DeliveryError(false); }
-    this.running.set(id, child);
-    const done = new Promise<number | null>(resolve => child.on('close', code => {
-      if (this.running.get(id) === child) this.running.delete(id);
-      if (code !== 0) console.warn(`[Claude] Headless turn exited with ${code}: ${errors.trim().split('\n').at(-1) ?? ''}`);
-      resolve(code);
-    }));
-    child.stdin!.end(text);
-    return { done };
+    return file ? (await describeTranscript(file).catch(() => undefined))?.title : undefined;
   }
 }

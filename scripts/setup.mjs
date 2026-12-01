@@ -7,12 +7,9 @@ import { execFileSync } from 'node:child_process';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const envPath = join(root, '.env');
 const label = 'com.user.claude-call';
-let claude = 'claude';
-try { claude = execFileSync('/bin/sh', ['-lc', 'command -v claude'], { encoding: 'utf8' }).trim() || claude; } catch {}
 if (!existsSync(envPath)) {
   let env = readFileSync(join(root, '.env.example'), 'utf8');
-  env = env.replace(/^BRIDGE_TOKEN=$/m, `BRIDGE_TOKEN=${randomBytes(32).toString('hex')}`)
-    .replace(/^CLAUDE_BIN=claude$/m, `CLAUDE_BIN=${JSON.stringify(claude)}`);
+  env = env.replace(/^BRIDGE_TOKEN=$/m, `BRIDGE_TOKEN=${randomBytes(32).toString('hex')}`);
   writeFileSync(envPath, env, { mode: 0o600, flag: 'wx' });
 }
 chmodSync(envPath, 0o600);
@@ -72,7 +69,8 @@ if (process.argv.includes('--activate')) {
   writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 });
 
   // The CLI edits its own config file, preserving unrelated configuration.
-  const bin = config.CLAUDE_BIN || claude;
+  const { findClaudeBin } = await import('../dist/src/claude-client.js');
+  const bin = findClaudeBin(config.CLAUDE_BIN);
   try { execFileSync(bin, ['mcp', 'remove', '--scope', 'user', 'voice_bridge'], { stdio: 'ignore' }); } catch {}
   execFileSync(bin, ['mcp', 'add', '--scope', 'user', 'voice_bridge', '--', process.execPath, join(root, 'dist/src/mcp-server.js')], { stdio: 'inherit' });
 
@@ -88,15 +86,18 @@ When a consequential iMessage instruction calls for a thoughtful acknowledgment 
   const updated = bridgeBlock.test(original) ? original.replace(bridgeBlock, bridgeInstructions) : original + (original ? '\n' : '') + bridgeInstructions + '\n';
   if (updated !== original) { backup(memoryPath); writeFileSync(memoryPath, updated); }
 
-  // Live chats need the channel flag. This zsh function adds it for interactive sessions and leaves subcommands alone.
+  // Terminal chats need the channel flag, and Remote Control puts them in the Claude apps. This zsh function
+  // adds both for interactive sessions, leaves subcommands alone, and finds the desktop app's copy of claude.
   const zshrc = join(homedir(), '.zshrc');
   const launcher = `# >>> claude-call >>>
 claude() {
+  local bin
+  bin=$(${shellQuote(process.execPath)} ${shellQuote(join(root, 'dist/src/claude-path.js'))} 2>/dev/null) || bin=claude
   case "$1" in
-    mcp|config|doctor|update|upgrade|install|plugin|plugins|auth|login|logout|setup-token|migrate-installer|agents|remote-control) command claude "$@"; return ;;
+    mcp|config|doctor|update|upgrade|install|plugin|plugins|auth|login|logout|setup-token|migrate-installer|agents|remote-control) "$bin" "$@"; return ;;
   esac
-  for arg in "$@"; do case "$arg" in -p|--print|-v|--version|-h|--help) command claude "$@"; return ;; esac; done
-  command claude --dangerously-load-development-channels server:voice_bridge "$@"
+  for arg in "$@"; do case "$arg" in -p|--print|-v|--version|-h|--help) "$bin" "$@"; return ;; esac; done
+  "$bin" --remote-control --dangerously-load-development-channels server:voice_bridge "$@"
 }
 # <<< claude-call <<<`;
   const shellOriginal = existsSync(zshrc) ? readFileSync(zshrc, 'utf8') : '';
@@ -111,7 +112,7 @@ claude() {
   writeFileSync(destination, plist);
   try { execFileSync('/bin/launchctl', ['bootout', `gui/${process.getuid()}/${label}`], { stdio: 'ignore' }); } catch {}
   execFileSync('/bin/launchctl', ['bootstrap', `gui/${process.getuid()}`, destination], { stdio: 'inherit' });
-  console.log('Installed the MCP server, hooks, status line, CLAUDE.md instructions, the claude launcher in ~/.zshrc, and the launchd service.\nOpen a new terminal and start Claude Code with `claude`. Accept the development channel warning once per launch.');
+  console.log('Installed the MCP server, hooks, status line, CLAUDE.md instructions, the claude launcher in ~/.zshrc, and the launchd service.\nOpen a new terminal and start Claude Code with `claude`. Accept the development channel warning once per launch. Claude Call opens its own chats in Terminal and answers that warning itself.');
 } else {
   console.log(`Prepared private configuration: ${envPath}\nFill the blank values before activation. No service or live hooks have been installed.`);
 }

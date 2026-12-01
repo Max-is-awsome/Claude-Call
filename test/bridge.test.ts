@@ -11,7 +11,7 @@ import { Router } from '../src/session-router.js';
 import { createBridge } from '../src/server.js';
 import { Providers, validSignature } from '../src/providers.js';
 import { projectRoot, type Config } from '../src/config.js';
-import { ancestorPids, awaitPermission, handleHook } from '../src/escalate-hook.js';
+import { ancestorPids, handleHook } from '../src/escalate-hook.js';
 import { usageFromStatus } from '../src/statusline.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -19,7 +19,7 @@ import { bridgeVoice, isPlaybackEcho, streamSpeech, waitForCallerTurn } from '..
 import { openFlux } from '../src/deepgram-flux.js';
 import { latestUsageLimit, transcriptPath } from '../src/usage-limit.js';
 import { Claw, parseClawMessage, parseClawReaction, type ClawMessage, type ClawReaction } from '../src/claw.js';
-import { ClaudeClient, describeTranscript, lastAssistantText, launchedAsChannel, matchModel } from '../src/claude-client.js';
+import { ClaudeClient, answerFor, describeTranscript, findClaudeBin, lastAssistantText, launchedAsChannel, matchModel } from '../src/claude-client.js';
 import { reviewableRequest } from '../src/server.js';
 
 const config: Config = {
@@ -83,44 +83,37 @@ test('sessions come from Claude Code transcripts and final replies come from the
       JSON.stringify({ type: 'custom-title', customTitle: 'Docs pass' })].join('\n'));
     writeFileSync(file(ids[2]), userLine('/sub', 'Sidechain', { isSidechain: true }));
     writeFileSync(join(dir, '-workspace', 'not-a-session.jsonl'), userLine('/x', 'x'));
+    assert.deepEqual(await describeTranscript(file(ids[0])), { id: ids[0], title: 'Fix the login bug please', cwd: '/workspace' });
+    assert.deepEqual(await describeTranscript(file(ids[1])), { id: ids[1], title: 'Docs pass', cwd: '/other' });
+    assert.equal(await describeTranscript(join(dir, '-workspace', 'not-a-session.jsonl')), undefined);
     const client = new ClaudeClient('claude', dir);
-    const sessions = await client.sessions();
-    assert.deepEqual(sessions.map(s => [s.id, s.title, s.cwd]).sort(), [[ids[0], 'Fix the login bug please', '/workspace'], [ids[1], 'Docs pass', '/other']]);
+    assert.equal(await client.title(ids[1]), 'Docs pass');
+    assert.equal(await client.hasTranscript(ids[1]), true);
+    assert.equal(await client.hasTranscript('55555555-5555-4555-8555-555555555555'), false);
     assert.equal(await lastAssistantText(file(ids[0])), 'Tests pass.');
     assert.equal((await describeTranscript(file(ids[2]))), undefined);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('iMessages start headless Claude Code turns with the chosen model and effort', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'claude-cli-'));
-  const id = '11111111-1111-4111-8111-111111111111', fresh = '44444444-4444-4444-8444-444444444444';
+test('Terminal chats find the claude program and answer their startup questions', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'claude-app-'));
   try {
-    mkdirSync(join(dir, 'projects', '-workspace'), { recursive: true });
-    mkdirSync(join(dir, 'workspace'));
-    writeFileSync(join(dir, 'projects', '-workspace', `${id}.jsonl`), userLine(join(dir, 'workspace'), 'Hello'));
-    const bin = join(dir, 'fake-claude');
-    writeFileSync(bin, `#!/bin/sh\n{ pwd; printf '%s\\n' "$@"; echo "session=$CLAUDE_CALL_SESSION_ID headless=$CLAUDE_CALL_HEADLESS"; cat; } > "${dir}/run-$CLAUDE_CALL_SESSION_ID.txt"\n[ "$CLAUDE_CALL_SESSION_ID" = "${fresh}" ] && exit 3\nexit 0\n`);
-    chmodSync(bin, 0o755);
-    const client = new ClaudeClient(bin, join(dir, 'projects'), join(dir, 'settings.json'));
-    assert.equal(await client.setModel(id, 'opus 5.5', 'high'), 'Opus 5.5');
-    assert.equal(await client.setEffort(id, 'xhigh'), true);
-    assert.equal(await client.setEffort(id, 'ultra'), false);
-    const result = await client.deliverText(id, 'Ship it', 'message');
-    assert.equal(client.busy(id), true);
-    assert.equal(await result.done, 0);
-    assert.equal(client.busy(id), false);
-    const run = readFileSync(join(dir, `run-${id}.txt`), 'utf8').split('\n');
-    assert.equal(run[0].endsWith('/workspace'), true);
-    assert.deepEqual(run.slice(1, -2), ['-p', '--resume', id, '--output-format', 'json', '--model', 'claude-opus-5-5', '--effort', 'xhigh',
-      '--permission-prompt-tool', 'mcp__voice_bridge__permission_prompt']);
-    assert.deepEqual(run.slice(-2), [`session=${id} headless=1`, 'Ship it']);
-    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')), { [id]: { model: 'claude-opus-5-5', effort: 'xhigh' } });
-    const created = await client.deliverText(fresh, 'Start fresh', 'new', join(dir, 'workspace'));
-    assert.equal(await created.done, 3);
-    assert.deepEqual(readFileSync(join(dir, `run-${fresh}.txt`), 'utf8').split('\n').slice(1, 4), ['-p', '--session-id', fresh]);
-    await assert.rejects(client.deliverText('not-a-uuid', 'x', 'x', dir));
-    await assert.rejects(client.deliverText('55555555-5555-4555-8555-555555555555', 'x', 'x', join(dir, 'missing')));
+    for (const version of ['2.1.99', '2.1.330', 'notes']) mkdirSync(join(dir, version, 'build', 'claude.app/Contents/MacOS'), { recursive: true });
+    for (const version of ['2.1.99', '2.1.330']) writeFileSync(join(dir, version, 'build', 'claude.app/Contents/MacOS/claude'), '');
+    const previousPath = process.env.PATH;
+    process.env.PATH = '/nonexistent';
+    try {
+      assert.equal(findClaudeBin(undefined, dir), join(dir, '2.1.330', 'build', 'claude.app/Contents/MacOS/claude'));
+      assert.equal(findClaudeBin(join(dir, '2.1.99', 'build', 'claude.app/Contents/MacOS/claude'), dir), join(dir, '2.1.99', 'build', 'claude.app/Contents/MacOS/claude'));
+    } finally { process.env.PATH = previousPath; }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+  // Screens copied from a real Terminal launch of Claude Code 2.1.330.
+  assert.equal(answerFor(' Quick safety check: Is this a project you created or one you trust?\n\n ❯ No, exit\n   Yes, I trust this folder\n\n Enter to confirm · Esc to cancel'), 'down-enter');
+  assert.equal(answerFor('  WARNING: Loading development channels\n\n  ❯ 1. I am using this for local development\n    2. Exit\n\n  Enter to confirm · Esc to cancel'), 'enter');
+  assert.equal(answerFor('  Try the new fullscreen renderer?\n\n  ❯ 1. Yes, try it\n    2. Not now\n\n  Enter to confirm · Esc to cancel'), 'down-enter');
+  assert.equal(answerFor('  Claude in Chrome extension detected\n\n  ❯ No, keep browser tools off\n    Yes, use my browser\n\n  Enter to confirm · Esc to keep browser tools off'), 'enter');
+  assert.equal(answerFor('  /remote-control is active · Continue here, on your phone, or at https://claude.ai/code'), undefined);
+  assert.equal(answerFor('  Something new?\n  ❯ 1. Delete everything\n  Enter to confirm'), undefined);
 });
 
 test('only secret-free requests can be approved by reaction', () => {
@@ -184,8 +177,7 @@ async function openChannel(port: number, pid: number, channel = true) {
 test('the session menu lists live chats, keeps its numbering, and texts go straight into them', async () => {
   const { dir, router } = tempRouter();
   const claude = new ClaudeClient();
-  const deliveries: string[][] = [], texts: string[] = [];
-  claude.deliverText = async (id, text) => { deliveries.push([id, text]); return {}; };
+  const texts: string[] = [];
   const typed: unknown[][] = [];
   claude.typeInto = async (pid, line) => { typed.push([pid, line]); return pid !== 9999; };
   let receive: (message: ClawMessage) => void;
@@ -250,7 +242,6 @@ test('the session menu lists live chats, keeps its numbering, and texts go strai
 
     await send('2', 'ordinary-number');
     assert.deepEqual(second.received, [{ type: 'push', content: '2', meta: { message_id: 'claw_ordinary_number' } }]);
-    assert.deepEqual(deliveries, []);
     // The pushed message starts a turn whose final answer goes back by iMessage.
     const turn = await fetch(`http://127.0.0.1:${port}/internal/turn-text`, { method: 'POST',
       headers: { Authorization: `Bearer ${config.BRIDGE_TOKEN}`, 'Content-Type': 'application/json' },
@@ -280,21 +271,33 @@ test('the session menu lists live chats, keeps its numbering, and texts go strai
     await settle();
     assert.equal(event.decision, 'deny');
 
-    const createdIn: (string | undefined)[] = [];
-    claude.startSession = async cwd => {
+    // /session new opens a Terminal chat on the Mac and selects it once it connects.
+    const createdIn: string[] = [];
+    let created: Awaited<ReturnType<typeof openChannel>> | undefined;
+    claude.openChat = async cwd => {
       createdIn.push(cwd);
-      return { id: 'created-chat', title: 'New session', cwd: '/workspace' };
+      router.touch('created-chat', cwd, undefined, false, undefined, [7001]);
+      created = await openChannel(port, 7001);
+      sockets.push(created.ws);
+      return 7001;
     };
     await send('/session new', 'new-session');
+    await new Promise(resolve => setTimeout(resolve, 600));
     await send('/session new', 'new-session');
     assert.deepEqual(createdIn, ['/workspace']);
-    assert.match(texts.at(-1)!, /New Claude Code session created and selected/);
+    assert.match(texts.at(-1)!, /New Claude Code chat opened and selected/);
     assert.equal(new Router(join(dir, 'state.json')).textTarget()?.id, 'created-chat');
     await send('First instruction', 'new-session-first-text');
-    assert.deepEqual(deliveries.at(-1), ['created-chat', 'First instruction']);
-    claude.setModel = async () => 'Opus 5.5';
-    await send('/model opus 5.5', 'model-for-new');
-    assert.equal(texts.at(-1), 'Model set to Opus 5.5 for the next turn started from your phone.');
+    assert.equal(created!.received.at(-1).content, 'First instruction');
+
+    // A chat that isn't open in Terminal (like a desktop app chat) keeps the text for its next run.
+    router.touch('desktop', '/workspace');
+    router.select({ id: 'desktop', cwd: '/workspace', title: 'Desktop chat' });
+    await send('/model opus', 'model-desktop');
+    assert.match(texts.at(-1)!, /isn’t open in Terminal on the Mac/);
+    await send('Hello desktop', 'desktop-text');
+    assert.match(texts.at(-1)!, /isn’t open in Terminal on the Mac\. It’ll get your message the next time it runs/);
+    assert.deepEqual(router.pending('desktop').map(i => i.text), ['Hello desktop']);
   } finally { sockets.forEach(ws => ws.close()); bridge.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -496,10 +499,10 @@ test('MCP server advertises voice and status tools', async () => {
   try {
     await client.connect(transport);
     const result = await client.listTools();
-    assert.deepEqual(result.tools.map(t => t.name).sort(), ['ask_user_via_phone', 'check_voice_instructions', 'permission_prompt', 'send_project_status_text', 'thumbs_up_imessage']);
-    // Outside a bridge-started turn the permission tool always denies rather than guessing a chat.
-    const denied = await client.callTool({ name: 'permission_prompt', arguments: { tool_name: 'Bash', input: { command: 'ls' } } });
-    assert.equal(JSON.parse((denied.content as { text: string }[])[0].text).behavior, 'deny');
+    assert.deepEqual(result.tools.map(t => t.name).sort(), ['ask_user_via_phone', 'check_voice_instructions', 'send_project_status_text', 'thumbs_up_imessage']);
+    // It declares itself as a channel that can also answer permission prompts.
+    assert.deepEqual(client.getServerCapabilities()?.experimental, { 'claude/channel': {}, 'claude/channel/permission': {} });
+    assert.match(client.getInstructions() ?? '', /<channel source="voice_bridge">/);
   } finally { await client.close(); }
 });
 
@@ -654,11 +657,14 @@ test('an iMessage final reply survives restart and goes only to its matching tur
     async react(id: string, type: string) { actions.push(['reaction', id, type]); return true; }
   }
   const claude = new ClaudeClient();
-  claude.deliverText = async () => ({ turnId: 'phone-turn' });
   claude.hasTranscript = async () => true;
-  claude.sessions = async () => [{ id: 'chat', cwd: '/workspace', title: 'Chat' }];
   let bridge = createBridge(config, router, new Providers(config), claude, Messenger);
   await once(bridge.server.listen(0, '127.0.0.1'), 'listening');
+  // The chat runs in Terminal: its channel reports the same process the hooks see above them.
+  router.touch('chat', '/workspace', undefined, false, undefined, [process.ppid]);
+  const live = await openChannel((bridge.server.address() as { port: number }).port, process.ppid);
+  let current = router;
+  const turn = () => current.state.mirroredReplies?.chat?.turnId ?? 'none';
   const oldPort = process.env.PORT, oldToken = process.env.BRIDGE_TOKEN;
   process.env.PORT = String((bridge.server.address() as { port: number }).port);
   process.env.BRIDGE_TOKEN = config.BRIDGE_TOKEN;
@@ -704,12 +710,12 @@ test('an iMessage final reply survives restart and goes only to its matching tur
     assert.equal(router.textTarget()?.ended, false);
     await hook('desktop-turn', 'Private desktop reply');
     assert.deepEqual(actions, [['typing', true]]);
-    await hook('phone-turn', 'The build passed.');
-    await hook('phone-turn', 'The build passed.');
+    await hook(turn(), 'The build passed.');
+    await hook(turn(), 'The build passed.');
     assert.deepEqual(actions, [['typing', true], ['typing', false], ['text', 'The build passed.']]);
     receive!({ type: 'message', from: config.USER_PHONE_NUMBER, messageId: 'second', text: 'Is it deployed?' });
     await new Promise(resolve => setImmediate(resolve));
-    await hook('phone-turn', 'No.');
+    await hook(turn(), 'No.');
     assert.deepEqual(actions.slice(-3), [['typing', true], ['typing', false], ['reaction', 'second', 'dislike']]);
     receive!({ type: 'message', from: config.USER_PHONE_NUMBER, messageId: 'push', text: 'Push this to GitHub.' });
     await new Promise(resolve => setImmediate(resolve));
@@ -717,9 +723,9 @@ test('an iMessage final reply survives restart and goes only to its matching tur
       session_id: 'chat', cwd: '/workspace', hook_event_name: 'PreToolUse', turn_id,
     });
     assert.deepEqual(await modelHook('other-turn'), {});
-    assert.match((await modelHook('phone-turn')).hookSpecificOutput?.additionalContext ?? '', /verified routine success/);
-    assert.deepEqual(await modelHook('phone-turn'), {});
-    await hook('phone-turn', '👍');
+    assert.match((await modelHook(turn())).hookSpecificOutput?.additionalContext ?? '', /verified routine success/);
+    assert.deepEqual(await modelHook(turn()), {});
+    await hook(turn(), '👍');
     assert.deepEqual(actions.slice(-3), [['typing', true], ['typing', false], ['reaction', 'push', 'like']]);
     const reminder = 'Keep .env out of Git';
     receive!({ type: 'message', from: config.USER_PHONE_NUMBER, messageId: 'third', text: reminder });
@@ -734,10 +740,11 @@ test('an iMessage final reply survives restart and goes only to its matching tur
     bridge.close();
     clawReady = false;
     const restored = new Router(join(dir, 'state.json'));
+    current = restored;
     bridge = createBridge(config, restored, new Providers(config), claude, Messenger);
     await once(bridge.server.listen(0, '127.0.0.1'), 'listening');
     process.env.PORT = String((bridge.server.address() as { port: number }).port);
-    await hook('phone-turn', 'I verified .env stays local.');
+    await hook(turn(), 'I verified .env stays local.');
     assert.equal(restored.state.mirroredReplies?.chat.finalText, 'I verified .env stays local.');
     clawReady = true;
     await bridge.tick();
@@ -746,7 +753,7 @@ test('an iMessage final reply survives restart and goes only to its matching tur
   } finally {
     if (oldPort === undefined) delete process.env.PORT; else process.env.PORT = oldPort;
     if (oldToken === undefined) delete process.env.BRIDGE_TOKEN; else process.env.BRIDGE_TOKEN = oldToken;
-    bridge.close(); rmSync(dir, { recursive: true, force: true });
+    live.ws.close(); bridge.close(); rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -813,25 +820,36 @@ test('live permission prompts are relayed to iMessage and a reaction answers the
   }
 });
 
-test('headless bridge turns get iMessage approvals through the permission tool endpoint', async () => {
+test('desktop app chats text Done after long turns without taking over iMessage routing', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const { dir, router } = tempRouter();
   const texts: string[] = [];
-  let react: (reaction: ClawReaction) => void;
   class Messenger extends Claw {
-    constructor(c: Config, incoming: (message: ClawMessage) => void, reaction?: typeof react) { super(c, incoming, reaction); react = reaction!; }
-    async send(message: string) { texts.push(message); return { messageId: 'headless-alert' }; }
+    get connected() { return true; }
+    async send(message: string) { texts.push(message); }
   }
-  const bridge = createBridge({ ...config, CLAW_API_KEY: 'test-key' }, router, new Providers(config), new ClaudeClient(), Messenger);
+  const bridge = createBridge(config, router, new Providers(config), new ClaudeClient(), Messenger);
   await once(bridge.server.listen(0, '127.0.0.1'), 'listening');
   const previousPort = process.env.PORT, previousToken = process.env.BRIDGE_TOKEN;
   process.env.PORT = String((bridge.server.address() as { port: number }).port);
   process.env.BRIDGE_TOKEN = config.BRIDGE_TOKEN;
   try {
-    const decision = awaitPermission({ sessionId: 'bridge-chat', cwd: '/workspace', requestKey: 'a'.repeat(64), toolName: 'Bash', toolInput: { command: 'ls' }, mode: 'headless' });
+    router.touch('imessage-chat', '/workspace', undefined, false, undefined, [9100]);
+    router.state.sessions['imessage-chat'].terminal = true;
+    router.select({ id: 'imessage-chat', cwd: '/workspace', title: 'iMessage chat' });
+    // No turn_id: Claude Code's own hook payloads, as the desktop app sends them.
+    const desktop = { session_id: 'desktop-chat', cwd: '/workspace' };
+    await handleHook({ ...desktop, hook_event_name: 'UserPromptSubmit', prompt: 'Refactor the parser' });
+    t.mock.timers.tick(130_000);
+    await handleHook({ ...desktop, hook_event_name: 'Stop', last_assistant_message: 'Refactored.' });
     await new Promise(resolve => setTimeout(resolve, 50));
-    assert.match(texts.at(-1)!, /\nls\n/);
-    react!({ type: 'reaction', from: config.USER_PHONE_NUMBER, messageId: 'headless-alert', reactionType: 'like' });
-    assert.equal(await decision, 'allow');
+    assert.deepEqual(texts, ['Done']);
+    assert.equal(router.textTarget()?.id, 'imessage-chat');
+    await handleHook({ ...desktop, hook_event_name: 'UserPromptSubmit', prompt: 'Quick question' });
+    t.mock.timers.tick(30_000);
+    await handleHook({ ...desktop, hook_event_name: 'Stop', last_assistant_message: 'Answer.' });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.deepEqual(texts, ['Done']);
   } finally {
     if (previousPort === undefined) delete process.env.PORT; else process.env.PORT = previousPort;
     if (previousToken === undefined) delete process.env.BRIDGE_TOKEN; else process.env.BRIDGE_TOKEN = previousToken;

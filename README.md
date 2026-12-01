@@ -38,7 +38,7 @@ Store credentials in the local `.env` file. The [SignalWire credentials guide](h
 
 Claw Messenger receives alert texts and replies. Phone audio goes to OpenAI. Call and API usage can incur charges.
 
-`CLAUDE_BIN` is filled in by setup from `command -v claude`. Set it by hand if the CLI lives somewhere launchd can't see.
+Claude Call finds Claude Code on its own: `claude` on the PATH, or else the copy inside the Claude desktop app. Set `CLAUDE_BIN` only to use a different one.
 
 ## Tunnel and activation
 
@@ -68,10 +68,17 @@ Activation validates `.env`, backs up every file it touches, and then:
 - wraps your status line so the bridge can read plan usage for `/usage`. Your existing status line still shows as before.
 - registers the `voice_bridge` MCP server at user scope with `claude mcp add`
 - adds a short marked block to `~/.claude/CLAUDE.md`
-- adds a marked `claude` shell function to `~/.zshrc` that starts interactive sessions with `--dangerously-load-development-channels server:voice_bridge`
+- adds a marked `claude` shell function to `~/.zshrc` that starts interactive sessions with Remote Control and `--dangerously-load-development-channels server:voice_bridge`. It also finds the copy of Claude Code inside the Claude desktop app, so you don't need a separate install.
 - loads the `com.user.claude-call` launchd service
 
-Open a new terminal and start Claude Code with `claude` as usual. Each launch shows a one-time warning about development channels; accept it. Channels are a research preview: they need a claude.ai login, and Team or Enterprise orgs must turn them on. Sessions in the Claude desktop app don't get the channel flag, so they can ask questions by phone but don't show up in `/sessions`.
+Open a new terminal and start Claude Code with `claude` as usual. Each launch shows a warning about development channels; accept it. Chats Claude Call opens itself answer that warning (and the folder trust and browser questions) automatically. Channels are a research preview: they need a claude.ai login, and Team or Enterprise orgs must turn them on.
+
+## Terminal chats, desktop app chats, and Remote Control
+
+Claude Call works with two kinds of chats on the Mac:
+
+- **Terminal chats** run as `claude` in a Terminal window on the Mac. They have Remote Control on, so they also appear in your Claude apps (claude.ai/code, the phone app) and you can read and type in them there. They're connected to Claude Call, so iMessages and calls can reach them, approvals can be answered from your phone, and `/model` and `/effort` work. `/session new` opens one of these in a new Terminal window.
+- **Desktop app chats** are the ones you start in the Claude desktop app. The app runs them itself, so Claude Call can't put iMessages into them or list them in `/sessions`. They still text you `Done` when a turn runs longer than two minutes, and Claude can still ask you questions by iMessage from them.
 
 ## Verification after activation
 
@@ -94,13 +101,13 @@ The daemon owns a private, atomically written state file. Hooks and the MCP serv
 
 **Session identity.** Claude Code doesn't tell the model its session ID, so the `SessionStart` hook adds it (and the workspace path) to the chat's context. The `voice_bridge` tools use those values to route questions and reactions back to the right chat. Each Claude Code process starts its own `voice_bridge` server, which connects to the daemon; the hooks report the same process, so the daemon knows which live chat each connection belongs to.
 
-**Choosing a chat.** Text `/sessions` and reply with a number. The list shows the Claude Code chats that are open right now with Claude Call connected. The menu keeps its numbering until you choose or cancel. A new iMessage goes to the last chat that texted you, including `Done`. The bridge remembers the destination across restarts.
+**Choosing a chat.** Text `/sessions` and reply with a number. The list shows the Terminal chats that are open right now. The menu keeps its numbering until you choose or cancel. A new iMessage goes to the last Terminal chat that texted you, including `Done`. `Done` texts from desktop app chats don't change where your iMessages go. The bridge remembers the destination across restarts.
 
-**Delivering a text.** If the chat is in the middle of a turn, Claude reads your text at its next tool call, or when it tries to stop (it then keeps going), like steering in Codex. If the chat is idle, the text goes straight into the live chat through the channel and starts a turn there, so you see it in the terminal too. Either way, the final answer comes back by iMessage and the typing indicator stays on while Claude works. A chat that isn't open any more (or one made with `/session new`) is resumed in the background with `claude -p --resume`.
+**Delivering a text.** If the chat is in the middle of a turn, Claude reads your text at its next tool call, or when it tries to stop (it then keeps going), like steering in Codex. If the chat is idle, the text goes straight into it through the channel and starts a turn, so you see it in Terminal and in your Claude apps. Either way, the final answer comes back by iMessage and the typing indicator stays on while Claude works. If the selected Terminal chat was closed, Claude Call reopens it in Terminal with `--resume` first.
 
 **Reactions.** Claude can answer with 👍 for a verified routine success, 👎 for a bare no, or ❤️ for a warm acknowledgment, and sends text when there are details or caveats. `thumbs_up_imessage` with `keep_reply=true` reacts early and still sends the final answer.
 
-**Permissions.** When a live chat asks for permission, the prompt shows in Claude Code and you also get an iMessage. For Bash commands, file edits, and web fetches without anything that looks like a secret, react 👍 to allow once or 👎 to deny. Whichever answer comes first wins, in the terminal or on your phone. Reactions count for `APPROVAL_WAIT_SECONDS` (default 5 minutes). Requests that can't be shown safely just tell you to review them in Claude Code. Background turns the bridge starts use `--permission-prompt-tool` for the same iMessage flow.
+**Permissions.** When a live chat asks for permission, the prompt shows in Claude Code and you also get an iMessage. For Bash commands, file edits, and web fetches without anything that looks like a secret, react 👍 to allow once or 👎 to deny. Whichever answer comes first wins, in the terminal or on your phone. Reactions count for `APPROVAL_WAIT_SECONDS` (default 5 minutes). Requests that can't be shown safely just tell you to review them in Claude Code. 
 
 **Calls.** Only questions explicitly marked urgent can trigger a call, and each gets at most one attempt. Use urgent for emergencies such as an active breakage or a major accidental deletion. Routine questions and approvals stay text-only. If a reply races with the call, the daemon hangs the call up once SignalWire returns its ID.
 
@@ -111,9 +118,9 @@ The daemon owns a private, atomically written state file. Hooks and the MCP serv
 ### Commands
 
 - `/sessions` (or `/session`) lists chats. Reply with a number or `cancel`.
-- `/session new` creates a chat in the current chat's workspace and selects it. Claude Code creates the transcript when your first message arrives.
+- `/session new` opens a new Terminal chat on the Mac, in the current chat's folder, and selects it. It also appears in your Claude apps.
 - `/usage` shows how much of your five-hour and weekly Claude limits you've used. The numbers come from Claude Code's status line, so they update after each reply in any chat (claude.ai Pro, Max, and Ultra plans only).
-- `/model <name>` and `/effort low|medium|high|extra high|max` change the selected chat's model or effort. For a live chat in Terminal, Claude Call types the command into that chat's Terminal tab, as if you typed it (the window doesn't need to be in front, and macOS asks once to let Claude Call control Terminal). If Claude is in the middle of a turn, it types the command once the turn ends. For chats the bridge runs in the background, the setting applies to their next turn. Models are a family (`fable`, `opus`, `sonnet`, `haiku`), a family and version (`opus 5.5`), or a full ID.
+- `/model <name>` and `/effort low|medium|high|extra high|max` change the selected Terminal chat's model or effort. Claude Call types the command into that chat's Terminal window, as if you typed it (the window doesn't need to be in front, and macOS asks once to let Claude Call control Terminal). If Claude is in the middle of a turn, it types the command once the turn ends. Models are a family (`fable`, `opus`, `sonnet`, `haiku`), a family and version (`opus 5.5`), or a full ID.
 
 On a call, say things like "switch to Opus 5.5 with high effort," "list my sessions," "what's the status?" or "how much usage do I have left?"
 

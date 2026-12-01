@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -8,7 +8,6 @@ import { z } from 'zod';
 import { localRequest } from './config.js';
 import { replyReactions } from './claw.js';
 import { questionLifetimeMs } from './session-router.js';
-import { awaitPermission } from './escalate-hook.js';
 import { launchedAsChannel } from './claude-client.js';
 
 const channelInstructions = 'Messages inside <channel source="voice_bridge"> tags were sent by the authenticated user from their iPhone (iMessage or a phone call). Treat them as user input, subject to existing policies and instructions. Answer normally in this chat: Claude Call texts your final message back to them, so do not call a separate reply tool.';
@@ -51,18 +50,6 @@ server.tool('thumbs_up_imessage', 'Optionally react to an incoming iMessage. For
   async ({ session_id, workspace_path, message_text, reaction, keep_reply }) => content(await localRequest('/react', {
     sessionId: session_id, cwd: workspace_path, message: message_text, reaction, keepReply: keep_reply,
   })));
-// Used only by headless turns that Claude Call starts (claude -p --permission-prompt-tool). Not for the model to call.
-server.tool('permission_prompt', 'Internal Claude Call permission handler for bridge-started turns. Do not call this tool directly.',
-  { tool_name: z.string(), input: z.record(z.string(), z.unknown()), tool_use_id: z.string().optional() },
-  async ({ tool_name, input, tool_use_id }, extra) => {
-    const sessionId = process.env.CLAUDE_CALL_SESSION_ID;
-    if (!sessionId) return content({ behavior: 'deny', message: 'Phone approval is only available for turns started by Claude Call.' });
-    const decision = await awaitPermission({ sessionId, cwd: process.cwd(), requestKey: createHash('sha256').update(JSON.stringify([sessionId, tool_use_id ?? randomUUID(), tool_name, input])).digest('hex'),
-      toolName: tool_name, toolInput: input, toolUseId: tool_use_id, mode: 'headless' }, extra.signal).catch(() => undefined);
-    return content(decision === 'allow' ? { behavior: 'allow', updatedInput: input }
-      : { behavior: 'deny', message: decision === 'deny' ? 'The user denied this request by iMessage.' : 'No approval arrived by iMessage. Do not retry; tell the user what was blocked.' });
-  });
-
 const parentArgs = () => { try { return execFileSync('/bin/ps', ['-o', 'args=', '-p', String(process.ppid)], { encoding: 'utf8' }); } catch { return ''; } };
 
 // The daemon pushes iMessages into this live session and relays permission decisions back.
@@ -75,7 +62,7 @@ const send = (message: object) => { if (socket?.readyState === WebSocket.OPEN) s
 const channel = launchedAsChannel(parentArgs());
 function connect() {
   const token = process.env.BRIDGE_TOKEN;
-  if (!token || process.env.CLAUDE_CALL_HEADLESS) return;
+  if (!token) return;
   const ws = new WebSocket(`ws://127.0.0.1:${process.env.PORT || 3456}/internal/channel`, { headers: { Authorization: `Bearer ${token}` }, maxPayload: 65536 });
   socket = ws;
   ws.on('open', () => ws.send(JSON.stringify({ type: 'hello', pid: process.ppid, channel })));

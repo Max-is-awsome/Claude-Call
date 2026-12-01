@@ -6,9 +6,10 @@ import { pathToFileURL } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
 import { serverConfig, projectRoot, type Config } from './config.js';
-import { Router, questionLifetimeMs, type MirroredReply } from './session-router.js';
+import { Router, type MirroredReply } from './session-router.js';
 import { Providers, equalSecret, validSignature, xml } from './providers.js';
-import { ClaudeClient, DeliveryError, describeTranscript, effortLevels, matchModel, type SessionChoice } from './claude-client.js';
+import { homedir } from 'node:os';
+import { ClaudeClient, describeTranscript, effortLevels, matchModel, type SessionChoice } from './claude-client.js';
 import { bridgeVoice, type VoiceContext } from './voice-session.js';
 import { Claw, replyReactions, type ClawMessage, type ReplyReaction } from './claw.js';
 import { latestUsageLimit, transcriptPath } from './usage-limit.js';
@@ -39,7 +40,7 @@ export function reviewableRequest(tool: string, input: unknown) {
 }
 const activityInput = z.object({ sessionId, cwd: z.string().max(4096), pids: z.array(z.number().int().positive()).max(16).optional(), summary: z.string().max(4000).optional(), ended: z.boolean().optional(), cancel: z.boolean().optional(), transcript: z.string().max(4096).optional() });
 
-export function createBridge(c: Config, router: Router, providers = new Providers(c), claude = new ClaudeClient(c.CLAUDE_BIN, undefined, resolve(projectRoot, 'data/claude-settings.json')), Messenger = Claw) {
+export function createBridge(c: Config, router: Router, providers = new Providers(c), claude = new ClaudeClient(), Messenger = Claw) {
   const startedAt = Date.now();
   const app = express();
   app.disable('x-powered-by');
@@ -65,6 +66,21 @@ export function createBridge(c: Config, router: Router, providers = new Provider
   const sessionForPid = (pid: number) => Object.values(router.state.sessions)
     .filter(session => !session.ended && session.pids?.includes(pid)).sort((a, b) => b.updatedAt - a.updatedAt)[0];
   const liveChannel = (id: string) => [...channels].find(conn => conn.channel && sessionForPid(conn.pid)?.id === id);
+  const waitFor = async <T>(check: () => T | undefined, ms: number) => {
+    for (const end = Date.now() + ms; Date.now() < end; await new Promise(resolve => setTimeout(resolve, 500))) {
+      const value = check();
+      if (value) return value;
+    }
+  };
+  // A chat counts as a Terminal chat once it has connected through the voice_bridge channel.
+  const markTerminal = () => {
+    let changed = false;
+    for (const conn of channels) {
+      const session = conn.channel ? sessionForPid(conn.pid) : undefined;
+      if (session && !session.terminal) { session.terminal = true; changed = true; }
+    }
+    if (changed) router.save();
+  };
   async function liveSessions(): Promise<SessionChoice[]> {
     const live = new Map<string, SessionChoice>();
     for (const conn of channels) {
@@ -89,7 +105,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       }
     })();
   }
-  const turnRunning = (id: string) => claude.busy(id) || (runningTurns.has(id) && Date.now() - (router.state.sessions[id]?.updatedAt ?? 0) < 600_000);
+  const turnRunning = (id: string) => (runningTurns.has(id) && Date.now() - (router.state.sessions[id]?.updatedAt ?? 0) < 600_000);
   let typing = false;
   const updateTyping = () => {
     const active = [...replies.values()].some(reply => reply.finalText === undefined && reply.reaction !== 'final'
@@ -111,7 +127,8 @@ export function createBridge(c: Config, router: Router, providers = new Provider
   async function sendFromSession(id: string, body: string) {
     const beforeSwitch = sessionSwitch;
     const sent = await claw.send(body);
-    if (sessionSwitch === beforeSwitch) router.state.textSessionId = id;
+    // Only Terminal chats take iMessages, so texts from desktop app chats (like Done) don't move your iMessage chat.
+    if (sessionSwitch === beforeSwitch && router.state.sessions[id]?.terminal) router.state.textSessionId = id;
     const messageId = sent?.messageId ?? sent?.message_id;
     if (typeof messageId === 'string') router.rememberStatusText(messageId, id);
     else router.save();
@@ -140,14 +157,16 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         const format = (percent: number | undefined) => percent === undefined ? 'unavailable' : `${Math.round(percent)}% used`;
         await claw.send(`Claude usage\n5-hour limit: ${format(limits.fiveHour)}\nWeekly limit: ${format(limits.weekly)}`);
       } else if (start) {
-        // Claim the incoming message first. A timed-out create may have succeeded.
+        // Claim the incoming message first so a retried text doesn't open a second chat.
         remember();
-        let choice;
-        try { choice = await claude.startSession(router.textTarget()?.cwd || undefined); }
-        catch { await claw.send('I couldn’t confirm the new session. Check /sessions before trying again.'); return; }
-        router.select(choice);
+        const cwd = router.textTarget()?.cwd || homedir();
+        const pid = await claude.openChat(cwd).catch(() => undefined);
+        const session = pid ? await waitFor(() => { const found = sessionForPid(pid); return found && liveChannel(found.id) ? found : undefined; }, 30_000) : undefined;
+        if (!session) { await claw.send('I opened a new chat on the Mac but couldn’t confirm it connected. Check /sessions in a moment.'); return; }
+        markTerminal();
+        router.select({ id: session.id, cwd: session.cwd, title: 'New chat' });
         sessionSwitch++;
-        await claw.send('New Claude Code session created and selected. Send your first message whenever you’re ready.');
+        await claw.send('New Claude Code chat opened and selected. It’s also in your Claude apps. Send your first message whenever you’re ready.');
       } else if (model || effort) {
         remember();
         const selected = router.textTarget();
@@ -169,24 +188,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
           await claw.send(await typeCommand(conn.pid, command) ? `${label}.` : `I couldn’t find that chat’s Terminal window. Type ${command} in it on your Mac.`);
           return;
         }
-        if (effort) {
-          const level = (effort[1] ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
-          if (!Object.hasOwn(effortLevels, level)) {
-            await claw.send('Use /effort followed by low, medium, high, extra high, or max.');
-            return;
-          }
-          let applied: boolean;
-          try { applied = await claude.setEffort(selected.id, effortLevels[level as keyof typeof effortLevels]); }
-          catch { await claw.send('I couldn’t save the effort change.'); return; }
-          await claw.send(applied ? `Effort set to ${level} for the next turn started from your phone.` : `I couldn’t use ${level} effort.`);
-          return;
-        }
-        if (!model) return;
-        if (!model[1]?.trim() || model[1].length > 100) { await claw.send('Send /model followed by the model name.'); return; }
-        let name: string | null | undefined;
-        try { name = await claude.setModel(selected.id, model[1]); }
-        catch { await claw.send('I couldn’t save the model change.'); return; }
-        await claw.send(name ? `Model set to ${name} for the next turn started from your phone.` : 'I couldn’t match that model name. Try fable, opus, sonnet, or haiku, with an optional version.');
+        await claw.send('That chat isn’t open in Terminal on the Mac, so I can’t change it. Pick an open chat with /sessions.');
       } else if (list) {
         if (!menu) {
           const available = await liveSessions();
@@ -223,16 +225,8 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     if (!e) {
       const target = router.textTarget();
       if (!message.replyTo && target?.ended) {
-        // A Claude Code process can end while its chat remains available to resume.
-        const available = await liveSessions().catch(() => [] as SessionChoice[]);
-        if (router.textTarget()?.id !== target.id) {
-          await claw.send('The selected chat changed. Send your message again to use the new selection.');
-          return;
-        }
-        // A closed chat can still be resumed from its transcript; the bridge runs it in the background.
-        const choice = available.find(session => session.id === target.id);
-        if (choice) router.touch(choice.id, choice.cwd);
-        else if (await claude.hasTranscript(target.id)) router.touch(target.id, target.cwd);
+        // A closed Terminal chat is reopened in Terminal when the message is delivered.
+        if (target.terminal && await claude.hasTranscript(target.id)) router.touch(target.id, target.cwd);
       }
       const queued = router.followUp(message);
       if (queued) {
@@ -419,25 +413,8 @@ export function createBridge(c: Config, router: Router, providers = new Provider
   app.post('/internal/activity', async (req, res) => {
     const a = activityInput.parse(req.body);
     router.touch(a.sessionId, a.cwd, a.summary, a.ended, a.transcript ? transcriptPath(a.transcript, a.sessionId) : undefined, a.pids);
+    if (a.pids) markTerminal();
     if (a.cancel || a.ended) await endCalls(router.cancel(a.sessionId));
-    res.json({ ok: true });
-  });
-  const permissionInput = z.object({
-    sessionId, cwd: z.string().min(1).max(4096), requestKey: z.string().regex(/^[a-f0-9]{64}$/), toolName: z.string().min(1).max(200),
-    toolInput: z.unknown(), toolUseId: z.string().max(200).optional(), mode: z.enum(['interactive', 'headless']),
-  });
-  app.post('/internal/permission', (req, res) => {
-    const a = permissionInput.parse(req.body);
-    if (!router.state.sessions[a.sessionId] || router.state.sessions[a.sessionId].ended) router.touch(a.sessionId, a.cwd);
-    const waitSeconds = a.mode === 'headless' ? questionLifetimeMs / 1000 : c.APPROVAL_WAIT_SECONDS;
-    const summary = reviewableRequest(a.toolName, a.toolInput);
-    const result = createEvent({ sessionId: a.sessionId, key: `permission:${a.requestKey}`, kind: 'approval',
-      question: summary ?? `Claude Code wants to use ${a.toolName.slice(0, 80)}.` }, summary, waitSeconds);
-    res.json({ id: result.id, waitSeconds });
-  });
-  app.post('/internal/permission/expire', (req, res) => {
-    const e = router.state.events[z.object({ id: z.string() }).parse(req.body).id];
-    if (e?.kind === 'approval' && e.reply === null) { e.cancelled = true; router.save(); }
     res.json({ ok: true });
   });
   function createEvent(a: z.infer<typeof eventInput>, approvalCommand?: string, delay = c.ESCALATION_TIMEOUT_SECONDS) {
@@ -561,48 +538,31 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     // A running turn picks the message up at its next tool call or when it stops.
     if (turnRunning(id)) return { delivered: false, queued: true, active: true,
       message: 'Queued. The chat is working and will read it at its next step.' };
-    // A live chat started with the voice_bridge channel takes the message directly and starts a turn.
-    const conn = liveChannel(id);
+    // A live Terminal chat takes the message directly through its channel and starts a turn.
+    let conn = liveChannel(id);
+    const session = router.state.sessions[id];
+    if (!conn && session?.terminal && await claude.hasTranscript(id)) {
+      // A closed Terminal chat is reopened where it was, the way you'd run claude --resume yourself.
+      const pid = await claude.openChat(session.cwd, id).catch(() => undefined);
+      if (pid) conn = await waitFor(() => liveChannel(id), 30_000);
+    }
     if (conn) {
       const turnId = randomUUID();
       conn.socket.send(JSON.stringify({ type: 'push', content: message, meta: { message_id: instructionId.replace(/\W/g, '_').slice(0, 100) } }));
       activeTurns.set(id, turnId);
       runningTurns.set(id, Date.now());
       pendingChannelTurns.set(id, { turnId, at: Date.now() });
-      const session = router.state.sessions[id];
       if (session) session.remoteTurn = turnId;
       router.delivered(id, [instructionId]);
       return { delivered: true, turnId };
     }
-    // Keep hooks from consuming the same instruction during direct submission.
-    queued.uncertain = true;
-    queued.remote = true;
-    router.save();
-    try {
-      const result = await claude.deliverText(id, message, instructionId, router.state.sessions[id]?.cwd);
-      router.delivered(id, [instructionId]);
-      void result.done?.then(code => {
-        if (code === 0) return;
-        const pending = replies.get(id);
-        if (pending && pending.finalText === undefined) { replies.delete(id); saveReplies(); updateTyping(); }
-        if (claw.connected) void claw.send('Claude Code stopped before it could reply. Check the session on your Mac.').catch(() => {});
-      });
-      return { delivered: true, turnId: result.turnId };
-    } catch (error) {
-      // shortcut: ambiguous transport failures require manual review; don't auto-retry a possibly accepted turn.
-      const uncertain = !(error instanceof DeliveryError) || error.uncertain;
-      if (!allowHookFallback && !uncertain) {
-        router.state.instructions = router.state.instructions.filter(item => item !== queued);
-        router.save();
-        return { delivered: false, message: 'The chat did not receive it. Tell the caller direct delivery failed and ask them to try again.' };
-      }
-      queued.uncertain = uncertain; router.save();
-      if (!allowHookFallback) return { delivered: false, uncertain: true,
-        message: 'Direct delivery is unconfirmed. Tell the caller to check the chat before repeating the instruction.' };
-      return { delivered: false, queued: true, message: queued.uncertain
-        ? 'Saved locally. Delivery to Claude Code is unconfirmed; check the chat before retrying.'
-        : 'Saved for the next time this chat runs in Claude Code. It hasn’t received it yet.' };
+    if (!allowHookFallback) {
+      router.state.instructions = router.state.instructions.filter(item => item !== queued);
+      router.save();
+      return { delivered: false, message: 'That chat isn’t open in Terminal on the Mac. Ask the caller to pick an open chat.' };
     }
+    return { delivered: false, queued: true,
+      message: 'That chat isn’t open in Terminal on the Mac. It’ll get your message the next time it runs. Text /sessions to pick an open chat.' };
   }
   const channelServer = new WebSocketServer({ noServer: true, maxPayload: 65536 });
   const permissionRequest = z.object({ type: z.literal('permission_request'), request_id: z.string().regex(/^[a-z]{5}$/),
@@ -614,6 +574,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       try { message = JSON.parse(data.toString()); } catch { return; }
       if (message?.type === 'hello' && Number.isInteger(message.pid) && message.pid > 1) {
         conn.pid = message.pid; conn.channel = message.channel === true; channels.add(conn);
+        markTerminal();
         return;
       }
       const request = permissionRequest.safeParse(message);
@@ -661,14 +622,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
           for (const command of commands) if (!await typeCommand(conn.pid, command)) return { error: 'The chat’s Terminal window was not found. Tell the caller to change it on the Mac.' };
           return { model: match?.displayName, effort, applies: 'now' };
         }
-        const value = effort ? effortLevels[effort] : undefined;
-        if (model) {
-          const name = await claude.setModel(id, model, value);
-          if (!name) return { error: 'No model matched. Ask the caller for fable, opus, sonnet, or haiku, with an optional version.' };
-          return { model: name, effort, applies: 'next turn started from the phone' };
-        }
-        if (!value || !await claude.setEffort(id, value)) return { error: 'That effort level is unavailable.' };
-        return { effort, applies: 'next turn started from the phone' };
+        return { error: 'That chat is not open in Terminal on the Mac, so its settings cannot be changed from the phone.' };
       },
       sessions: async () => (await liveSessions()).map(({id, title, cwd}) => ({ id, title, workspace: cwd, selected: id === callSessionId })),
       switchSession: async (query, id, workspace) => {
@@ -688,9 +642,9 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       status: async () => {
         const saved = router.state.sessions[callSessionId];
         if (!saved || saved.ended) return { error: 'No available session selected. Ask the caller to choose one.' };
-        const live = await claude.status(callSessionId).catch(() => null);
-        return { chat: live?.name ?? saved.title ?? callSessionId, workspace: saved.cwd, summary: saved.summary,
-          liveStatus: live?.status ?? 'unavailable', pendingQuestion: callSessionId === grant.sessionId ? grant.question : undefined };
+        const title = await claude.title(callSessionId).catch(() => undefined);
+        return { chat: title ?? saved.title ?? callSessionId, workspace: saved.cwd, summary: saved.summary,
+          liveStatus: turnRunning(callSessionId) ? 'working' : liveChannel(callSessionId) ? 'idle' : 'not open in Terminal', pendingQuestion: callSessionId === grant.sessionId ? grant.question : undefined };
       },
       submit: async reply => {
         if (callSessionId !== grant.sessionId) return { saved: false, error: 'Switch back to the original session to answer its question.' };
