@@ -58,7 +58,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
   const activeTurns = new Map<string, string>();
   const runningTurns = new Map<string, number>();
   // An interrupted turn fires no Stop hook, so a turn with no hook activity for ten minutes counts as idle.
-  type ChannelConn = { socket: WebSocket; pid: number; channel: boolean };
+  type ChannelConn = { socket: WebSocket; pid: number; channel: boolean; tty?: string };
   const channels = new Set<ChannelConn>();
   const relays = new Map<string, { conn: ChannelConn; requestId: string }>();
   const pendingChannelTurns = new Map<string, { turnId: string; at: number }>();
@@ -143,7 +143,8 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     const model = input.match(/^\/model(?:\s+([\s\S]+))?$/i);
     const effort = input.match(/^\/effort(?:\s+([\s\S]+))?$/i);
     const usage = /^\/usage$/i.test(input);
-    if (model || effort || list || start || usage || (menu && /^(?:\d+|cancel)$/i.test(input))) {
+    const remove = input.match(/^(?:delete|close|remove)\s+(\d+)$/i);
+    if (model || effort || list || start || usage || remove || (menu && /^(?:\d+|cancel)$/i.test(input))) {
       if (message.sentAt && !Number.isFinite(Date.parse(message.sentAt))) return;
       if (message.sentAt && Date.now() - Date.parse(message.sentAt) > 3600000) return;
       const remember = () => {
@@ -199,11 +200,31 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         remember();
         const lines = router.state.sessionMenu!.map((id, index) => `${index + 1}. ${router.state.sessions[id]?.title ?? 'Unavailable session'}${router.textTarget()?.id === id ? ' (selected)' : ''}`);
         let page = '';
-        for (const line of [...lines, '', 'Reply with a number to switch, or cancel.']) {
+        for (const line of [...lines, '', 'Reply with a number to switch, delete and a number to close that chat, or cancel.']) {
           if (page.length + line.length > 1700) { await claw.send(page.trim()); page = ''; }
           page += line + '\n';
         }
         await claw.send(page.trim());
+      } else if (remove) {
+        remember();
+        if (!menu) { await claw.send('Text /sessions first, then delete and the chat’s number.'); return; }
+        const id = menu[Number(remove[1]) - 1];
+        const session = id ? router.state.sessions[id] : undefined;
+        if (!id || !session) { await claw.send('That number isn’t in the menu. Reply with a listed number or cancel.'); return; }
+        const title = session.title ?? 'That chat';
+        const conn = liveChannel(id);
+        // Closing a chat ends its Claude Code process and Terminal window, and it won't be reopened by later texts.
+        session.terminal = false;
+        session.ended = true;
+        if (router.state.selectedSessionId === id) router.state.selectedSessionId = undefined;
+        if (router.state.textSessionId === id) router.state.textSessionId = undefined;
+        router.save();
+        await endCalls(router.cancel(id));
+        if (conn && !await claude.closeChat(conn.pid).catch(() => false)) {
+          await claw.send(`I couldn’t close ${title} on the Mac. It won’t get any more texts.`);
+          return;
+        }
+        await claw.send(`Closed ${title}.`);
       } else if (/^cancel$/i.test(input)) {
         router.state.sessionMenu = undefined;
         remember();
@@ -597,6 +618,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       try { message = JSON.parse(data.toString()); } catch { return; }
       if (message?.type === 'hello' && Number.isInteger(message.pid) && message.pid > 1) {
         conn.pid = message.pid; conn.channel = message.channel === true; channels.add(conn);
+        if (conn.channel) conn.tty = claude.ttyOf(conn.pid);
         markTerminal();
         return;
       }
@@ -608,7 +630,11 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         question: summary ?? `Claude Code wants to use ${request.data.tool_name.slice(0, 80)}.` }, summary, c.APPROVAL_WAIT_SECONDS);
       relays.set(result.id, { conn, requestId: request.data.request_id });
     });
-    socket.on('close', () => channels.delete(conn));
+    socket.on('close', () => {
+      channels.delete(conn);
+      // When a Terminal chat ends (closed here, /exit, or deleted in the app), close the window it leaves behind.
+      if (conn.tty) setTimeout(() => void claude.closeDeadTab(conn.tty!).catch(() => {}), 3000).unref();
+    });
   });
   server.on('upgrade', (req, socket, head) => {
     if (req.url === '/internal/channel') {

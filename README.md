@@ -101,7 +101,7 @@ The daemon owns a private, atomically written state file. Hooks and the MCP serv
 
 **Session identity.** Claude Code doesn't tell the model its session ID, so the `SessionStart` hook adds it (and the workspace path) to the chat's context. The `voice_bridge` tools use those values to route questions and reactions back to the right chat. Each Claude Code process starts its own `voice_bridge` server, which connects to the daemon; the hooks report the same process, so the daemon knows which live chat each connection belongs to.
 
-**Choosing a chat.** Text `/sessions` and reply with a number. The list shows the Terminal chats that are open right now. The menu keeps its numbering until you choose or cancel. A new iMessage goes to the last Terminal chat that texted you, including `Done`. `Done` texts from desktop app chats don't change where your iMessages go. The bridge remembers the destination across restarts.
+**Choosing a chat.** Text `/sessions` and reply with a number, or `delete` and a number to close that chat. The list shows the Terminal chats that are open right now. The menu keeps its numbering until you choose or cancel. A new iMessage goes to the last Terminal chat that texted you, including `Done`. `Done` texts from desktop app chats don't change where your iMessages go. The bridge remembers the destination across restarts.
 
 **Delivering a text.** If the chat is in the middle of a turn, Claude reads your text at its next tool call, or when it tries to stop (it then keeps going), like steering in Codex. If the chat is idle, the text goes straight into it through the channel and starts a turn, so you see it in Terminal and in your Claude apps. Either way, the final answer comes back by iMessage and the typing indicator stays on while Claude works. If the selected Terminal chat was closed, Claude Call reopens it in Terminal with `--resume` first.
 
@@ -118,6 +118,7 @@ The daemon owns a private, atomically written state file. Hooks and the MCP serv
 ### Commands
 
 - `/sessions` (or `/session`) lists chats. Reply with a number or `cancel`.
+- After `/sessions`, `delete` and a number (for example `delete 2`) closes that Terminal chat on the Mac: it types `/exit`, closes the window, and that chat won't be reopened by later texts.
 - `/session new` opens a new Terminal chat on the Mac, in the current chat's folder, and selects it. It also appears in your Claude apps.
 - `/usage` shows how much of your five-hour and weekly Claude limits you've used. The numbers come from Claude Code's status line, so they update after each reply in any chat (claude.ai Pro, Max, and Ultra plans only).
 - `/model <name>` and `/effort low|medium|high|extra high|max` change the selected Terminal chat's model or effort. Claude Call types the command into that chat's Terminal window, as if you typed it (the window doesn't need to be in front, and macOS asks once to let Claude Call control Terminal). If Claude is in the middle of a turn, it types the command once the turn ends. Models are a family (`fable`, `opus`, `sonnet`, `haiku`), a family and version (`opus 5.5`), or a full ID.

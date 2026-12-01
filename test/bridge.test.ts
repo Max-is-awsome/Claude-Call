@@ -223,7 +223,7 @@ test('the session menu lists live chats, keeps its numbering, and texts go strai
     const desktop = await openChannel(port, 5004, false);
     sockets.push(first.ws, second.ws, desktop.ws);
     await send('/sessions', 'menu');
-    assert.equal(texts.at(-1), '1. First chat\n2. Second chat\n\nReply with a number to switch, or cancel.');
+    assert.equal(texts.at(-1), '1. First chat\n2. Second chat\n\nReply with a number to switch, delete and a number to close that chat, or cancel.');
     assert.deepEqual(new Router(join(dir, 'state.json')).state.sessionMenu, ['first', 'second']);
     first.ws.close(); await settle();
     const reopened = await openChannel(port, 5001);
@@ -297,6 +297,25 @@ test('the session menu lists live chats, keeps its numbering, and texts go strai
     assert.equal(new Router(join(dir, 'state.json')).textTarget()?.id, 'created-chat');
     await send('First instruction', 'new-session-first-text');
     assert.equal(created!.received.at(-1).content, 'First instruction');
+
+    // "delete N" after /sessions closes that Terminal chat, and later texts don't reopen it.
+    const closed: number[] = [];
+    claude.closeChat = async pid => { closed.push(pid); return true; };
+    await send('/sessions', 'menu-before-delete');
+    const menuText = texts.at(-1)!;
+    assert.match(menuText, /delete and a number to close that chat/);
+    const firstNumber = menuText.split('\n').find(line => line.includes('First chat'))!.split('.')[0];
+    await send(`delete ${firstNumber}`, 'delete-first');
+    await send(`delete ${firstNumber}`, 'delete-first');
+    assert.deepEqual(closed, [5001]);
+    assert.equal(texts.at(-1), 'Closed First chat.');
+    assert.equal(router.state.sessions.first.terminal, false);
+    assert.equal(router.state.sessions.first.ended, true);
+    await send('delete 99', 'delete-missing');
+    assert.match(texts.at(-1)!, /isn’t in the menu/);
+    await send('cancel', 'cancel-menu');
+    await send('delete 1', 'delete-without-menu');
+    assert.equal(texts.at(-1), 'Text /sessions first, then delete and the chat’s number.');
 
     // A chat that isn't open in Terminal (like a desktop app chat) keeps the text for its next run.
     router.touch('desktop', '/workspace');

@@ -165,7 +165,7 @@ export class ClaudeClient {
     private bin = findClaudeBin(),
     private projects = join(claudeHome(), 'projects'),
   ) {}
-  private ttyOf(pid: number) {
+  ttyOf(pid: number) {
     try {
       const tty = execFileSync('/bin/ps', ['-o', 'tty=', '-p', String(pid)], { encoding: 'utf8' }).trim();
       return /^ttys\d+$/.test(tty) ? `/dev/${tty}` : undefined;
@@ -238,6 +238,36 @@ end run`, [command]).catch(() => '');
       const name = generated ? plainName(generated) : undefined;
       if (name) return name === generated || await this.keys(tty, `/rename ${name}`) ? name : undefined;
     }
+  }
+  /** Closes a Terminal window whose program has ended. Windows with anything still running are left alone. */
+  async closeDeadTab(tty: string) {
+    return (await osascript(`on run argv
+  if application "Terminal" is not running then return "missing"
+  tell application "Terminal"
+    repeat with i from 1 to count of windows
+      if (count of tabs of window i) is 1 and (tty of tab 1 of window i) is (item 1 of argv) then
+        if (count of (processes of tab 1 of window i)) is 0 then
+          close window i
+          return "closed"
+        end if
+        return "busy"
+      end if
+    end repeat
+  end tell
+  return "missing"
+end run`, [tty])) === 'closed';
+  }
+  /** Ends a Terminal chat: /exit like a person would, then a signal if it doesn't stop, then closes its window. */
+  async closeChat(pid: number) {
+    const tty = this.ttyOf(pid);
+    const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    const waitExit = async (ms: number) => { for (const end = Date.now() + ms; Date.now() < end && alive();) await new Promise(r => setTimeout(r, 250)); return !alive(); };
+    if (tty) await this.keys(tty, '/exit').catch(() => false);
+    if (!await waitExit(5000)) { try { process.kill(pid, 'SIGTERM'); } catch {} }
+    if (!await waitExit(5000)) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+    if (!await waitExit(2000)) return false;
+    if (tty) { await new Promise(r => setTimeout(r, 500)); await this.closeDeadTab(tty).catch(() => false); }
+    return true;
   }
   async hasTranscript(id: string) { return uuid.test(id) && !!(await this.transcriptFor(id)); }
   private async transcriptFor(id: string) {
