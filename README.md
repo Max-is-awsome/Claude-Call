@@ -135,6 +135,9 @@ The Mac must stay awake and online. Restarting the bridge keeps event state and 
 # Local verification only: fake telephony providers, no real calls
 npm test
 
+# Restart it (stops ngrok cleanly; launchd starts it again within 30 seconds)
+launchctl kill SIGTERM "gui/$(id -u)/com.user.claude-call"
+
 # Stop the background service
 launchctl bootout "gui/$(id -u)/com.user.claude-call"
 

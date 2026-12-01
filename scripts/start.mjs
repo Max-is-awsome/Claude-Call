@@ -25,3 +25,14 @@ if (process.env.CLOUDFLARED_TUNNEL_TOKEN) {
 run(process.execPath, ['dist/src/server.js']);
 process.on('SIGTERM', () => stop());
 process.on('SIGINT', () => stop());
+
+// SignalWire reaches the bridge only through the tunnel. If the public address stops answering (for example ngrok
+// still holds an endpoint from a copy that was killed abruptly), exit after three failed checks; ngrok shuts down
+// cleanly here and launchd starts everything again.
+let failures = 0;
+const publicHealth = new URL('/health', config.PUBLIC_WEBHOOK_URL);
+setTimeout(() => setInterval(async () => {
+  const ok = await fetch(publicHealth, { signal: AbortSignal.timeout(15000) }).then(r => r.ok, () => false);
+  failures = ok ? 0 : failures + 1;
+  if (failures === 3) { console.error('Public webhook address stopped answering; restarting the tunnel and bridge'); stop(1); }
+}, 60_000).unref(), 90_000).unref();
