@@ -11,7 +11,7 @@ It's a port of [Codex Call](https://github.com/Max-is-awsome/Codex-Call). The ph
 
 **Before you start:** a Mac with the Claude app (or Claude Code CLI) installed and signed in, and accounts with SignalWire, OpenAI, ngrok, and Claw Messenger. If this or another Mac has run Codex Call, [turn it off](#turn-off-codex-call-first) first.
 
-1. [Download Claude Call](https://github.com/Max-is-awsome/Claude-Call/archive/refs/heads/main.zip) and open the zip.
+1. [Download Claude Call](https://github.com/Max-is-awsome/Claude-Call/releases/latest/download/Claude-Call.zip) and open the zip.
 2. Double-click **Install Claude Call.command**. The first time, macOS blocks it because it isn't from the App Store: click **Done**, open **System Settings → Privacy & Security**, scroll down, click **Open Anyway**, and confirm.
 3. Click **Choose .env file** to use keys you already have, or **Type them in**. [`.env.example`](.env.example) lists the names; the sections below say where to get each value.
 4. Click **Install**, then **Connect number**.
@@ -22,7 +22,7 @@ The installer downloads Node.js and ngrok if the Mac doesn't have them, copies a
 **Or paste one line into Terminal.** It replaces steps 1 and 2 and doesn't trigger the macOS block. It downloads the latest Claude Call and starts the same installer:
 
 ```sh
-d=$(mktemp -d) && curl -fsSL https://github.com/Max-is-awsome/Claude-Call/archive/refs/heads/main.tar.gz | tar -xz -C "$d" && bash "$d/Claude-Call-main/Install Claude Call.command"
+d=$(mktemp -d) && curl -fsSL https://github.com/Max-is-awsome/Claude-Call/releases/latest/download/Claude-Call.zip -o "$d/c.zip" && unzip -q "$d/c.zip" -d "$d" && bash "$d/Claude-Call/Install Claude Call.command"
 ```
 
 ## Start, use, and delete chats
