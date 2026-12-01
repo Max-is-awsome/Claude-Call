@@ -65,7 +65,11 @@ export function createBridge(c: Config, router: Router, providers = new Provider
   // Each Claude Code process starts its own voice_bridge server; hooks report the same process among their ancestors.
   const sessionForPid = (pid: number) => Object.values(router.state.sessions)
     .filter(session => !session.ended && session.pids?.includes(pid)).sort((a, b) => b.updatedAt - a.updatedAt)[0];
-  const liveChannel = (id: string) => [...channels].find(conn => conn.channel && sessionForPid(conn.pid)?.id === id);
+  // The chat a Claude Code process is on now, even if a hook marked it ended (for example after a stray SessionEnd).
+  const currentForPid = (pid: number) => Object.values(router.state.sessions)
+    .filter(session => session.pids?.includes(pid)).sort((a, b) => b.updatedAt - a.updatedAt)[0];
+  const liveChannel = (id: string) => [...channels].find(conn => conn.channel && currentForPid(conn.pid)?.id === id
+    && router.state.sessions[id]?.terminal !== false);
   const waitFor = async <T>(check: () => T | undefined, ms: number) => {
     for (const end = Date.now() + ms; Date.now() < end; await new Promise(resolve => setTimeout(resolve, 500))) {
       const value = check();
@@ -585,6 +589,8 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     // A live Terminal chat takes the message directly through its channel and starts a turn.
     let conn = liveChannel(id);
     const session = router.state.sessions[id];
+    // Still running in its Terminal window: never open a second copy, which would take over its Remote Control.
+    if (conn && session?.ended) { session.ended = false; router.save(); }
     if (!conn && session?.terminal && await claude.hasTranscript(id)) {
       // A closed Terminal chat is reopened where it was, the way you'd run claude --resume yourself.
       const pid = await claude.openChat(session.cwd, id).catch(() => undefined);

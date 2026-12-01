@@ -668,6 +668,8 @@ test('an iMessage final reply survives restart and goes only to its matching tur
   }
   const claude = new ClaudeClient();
   claude.hasTranscript = async () => true;
+  const reopened: string[] = [];
+  claude.openChat = async (_cwd, id) => { reopened.push(id ?? 'new'); return undefined; };
   let bridge = createBridge(config, router, new Providers(config), claude, Messenger);
   await once(bridge.server.listen(0, '127.0.0.1'), 'listening');
   // The chat runs in Terminal: its channel reports the same process the hooks see above them.
@@ -715,9 +717,12 @@ test('an iMessage final reply survives restart and goes only to its matching tur
     await hook('voice-turn', 'Finished the work from the call.');
     assert.deepEqual(actions, []);
     await handleHook({ session_id: 'chat', cwd: '/workspace', hook_event_name: 'SessionEnd' });
+    // A stray SessionEnd while the chat's window is still running must not open a second copy of it.
     receive!({ type: 'message', from: config.USER_PHONE_NUMBER, messageId: 'first', text: 'What is the status?' });
-    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setTimeout(resolve, 50));
     assert.equal(router.textTarget()?.ended, false);
+    assert.deepEqual(reopened, []);
+    assert.equal(live.received.at(-1)?.content, 'What is the status?');
     await hook('desktop-turn', 'Private desktop reply');
     assert.deepEqual(actions, [['typing', true]]);
     await hook(turn(), 'The build passed.');
