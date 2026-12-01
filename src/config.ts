@@ -13,7 +13,7 @@ const httpsOrigin = z.string().refine(value => {
   return !!u && u.protocol === 'https:' && u.pathname === '/' && !u.search && !u.hash && !u.username && !u.password;
 }, 'Use an HTTPS origin without a path, query, or credentials');
 const phone = z.string().regex(/^\+[1-9]\d{7,14}$/);
-export function serverConfig() {
+export function serverConfig(env: NodeJS.Dict<string> = process.env) {
   const result = z.object({
     SIGNALWIRE_SPACE_URL: httpsOrigin.refine(v => URL.parse(v)?.hostname.endsWith('.signalwire.com') === true),
     SIGNALWIRE_PROJECT_ID: z.string().uuid(), SIGNALWIRE_API_TOKEN: z.string().min(10),
@@ -30,8 +30,11 @@ export function serverConfig() {
     ESCALATION_TIMEOUT_SECONDS: z.coerce.number().int().min(5).max(3600).default(60),
     APPROVAL_WAIT_SECONDS: z.coerce.number().int().min(5).max(3600).default(300),
     CLAUDE_BIN: z.string().default('claude'),
-  }).safeParse(process.env);
-  if (!result.success) throw new Error(`Set valid values in .env for: ${[...new Set(result.error.issues.map(issue => issue.path.join('.')))].join(', ')}`);
+  }).safeParse(env);
+  if (!result.success) {
+    const invalid = [...new Set(result.error.issues.map(issue => issue.path.join('.')))];
+    throw new Error(`Set valid values in .env for: ${invalid.join(', ')}`, { cause: invalid });
+  }
   return result.data;
 }
 export type Config = ReturnType<typeof serverConfig>;

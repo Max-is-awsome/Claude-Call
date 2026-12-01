@@ -1,8 +1,68 @@
 # Claude Call
 
-Claude Call connects [Claude Code](https://code.claude.com/docs) to iMessage through Claw Messenger and to phone calls through SignalWire. It runs as a local macOS service. Install Node.js 22 or later, the Claude Code CLI (signed in), and ngrok, then run `npm ci` and `npm run setup` from this repository to generate your private `.env`.
+Claude Call connects [Claude Code](https://code.claude.com/docs) to iMessage through Claw Messenger and to phone calls through SignalWire. It runs as a local macOS service.
 
 It's a port of [Codex Call](https://github.com/Max-is-awsome/Codex-Call). The phone, voice, and iMessage side is unchanged. Where Codex Call talked to the Codex app server and desktop app, Claude Call uses Claude Code [channels](https://code.claude.com/docs/en/channels) (to put texts into a live chat and answer its permission prompts), hooks, an MCP server, and the status line.
+
+## Install
+
+**Before you start:** a Mac with the Claude app (or Claude Code CLI) installed and signed in, and accounts with SignalWire, OpenAI, ngrok, and Claw Messenger. If this or another Mac has run Codex Call, [turn it off](#turn-off-codex-call-first) first.
+
+1. [Download Claude Call](https://github.com/Max-is-awsome/Claude-Call/archive/refs/heads/main.zip) and open the zip.
+2. Double-click **Install Claude Call.command**. The first time, macOS blocks it because it isn't from the App Store: click **Done**, open **System Settings → Privacy & Security**, scroll down, click **Open Anyway**, and confirm.
+3. Click **Choose .env file** to use keys you already have, or **Type them in**. [`.env.example`](.env.example) lists the names; the sections below say where to get each value.
+4. Click **Install**, then **Connect number**.
+5. Add your iPhone under [Claw Messenger Routes](https://www.clawmessenger.com/routes), open a new Terminal window, and type `claude`.
+
+The installer downloads Node.js and ngrok if the Mac doesn't have them, copies a downloaded Claude Call to `~/Claude-Call`, builds it, turns it on, and points your SignalWire number at it after asking (the old setting is saved in `data/`). Run it again any time to repair or update.
+
+**Or paste one line into Terminal.** It replaces steps 1 and 2 and doesn't trigger the macOS block. It downloads the latest Claude Call and starts the same installer:
+
+```sh
+d=$(mktemp -d) && curl -fsSL https://github.com/Max-is-awsome/Claude-Call/archive/refs/heads/main.tar.gz | tar -xz -C "$d" && bash "$d/Claude-Call-main/Install Claude Call.command"
+```
+
+## Start, use, and delete chats
+
+**In short:** start chats by text, by phone, or in Terminal on the Mac that runs Claude Call. **Don't use the New button in a Claude app.** Delete chats in any Claude app or by text, but not on a phone call.
+
+A full-feature chat is a **Terminal chat**: Claude Code running in a Terminal window on the Claude Call Mac, with Remote Control on. It also shows up in the Claude apps on your other devices, where you can read and type in it.
+
+### Start a chat
+
+| How you start it | Full Claude Call features? |
+| --- | --- |
+| Text `/session new` | ✅ Yes |
+| Call and say “open a new chat” | ✅ Yes |
+| Type `claude` in Terminal on the Claude Call Mac | ✅ Yes |
+| **New** in the Claude desktop app on the Claude Call Mac | ❌ No. It makes a desktop app chat (see below). |
+| **New** in a Claude app on another computer or phone, such as a MacBook | ❌ No, including when you pick a folder under **Remote Control**. |
+
+`/session new` and “open a new chat” start the chat in the current chat's folder.
+
+### What each kind of chat can do
+
+| On the Claude Call Mac | Terminal chat | Desktop app chat |
+| --- | --- | --- |
+| Text it, or pick it with `/sessions` | ✅ | ❌ |
+| Send it instructions on a call | ✅ | ❌ |
+| Approve its permission requests with 👍 or 👎 | ✅ | ❌ |
+| Change it with `/model` and `/effort` | ✅ | ❌ |
+| Read and type in it from your other devices | ✅ | ❌ Not by default |
+| Claude asks you questions by iMessage | ✅ | ✅ |
+| `Done` text after a long turn you typed | ✅ | ✅ |
+| Reopened automatically if it stops | ✅ | ❌ |
+
+### Delete a chat
+
+| What you do | What happens |
+| --- | --- |
+| Delete it in any Claude app, such as the desktop app on your MacBook | ✅ Claude Call closes it on the Mac within about a minute. |
+| Text `/sessions`, then `delete` and its number (for example `delete 2`) | ✅ It closes on the Mac and stays closed. To clear it from your Claude apps' list, delete it there too. |
+| Ask on a phone call | ❌ Calls can't delete chats. |
+| Type `/exit`, close the window, or restart the Mac | ❌ Not deleting. The chat reopens in about a minute. |
+
+Claude Call checks Terminal chats once a minute. It reopens a chat that stopped and restarts one whose Remote Control dropped. After three restarts in an hour it stops trying and texts you. A chat that never got a message has nothing to resume, so it isn't reopened.
 
 ## Turn off Codex Call first
 
@@ -19,15 +79,9 @@ To disconnect the Codex app on that computer too, run `codex mcp remove voice_br
 
 1. Open your SignalWire dashboard and select the project containing the number you want to use.
 2. Open **API Credentials**. Copy its **Project ID**.
-3. Create a new token named **Claude Call**, with the Voice permission needed for Compatibility API calls. Keep the project's existing tokens intact.
+3. Create a new token named **Claude Call**, with the Voice permission needed for Compatibility API calls and the Numbers permission so the installer can connect your number. Keep the project's existing tokens intact.
 4. On the same page, select **Show** for the **Signing Key** and copy it. Do not reset it.
-5. Open the private configuration file in Terminal:
-
-   ```sh
-   open -a TextEdit .env
-   ```
-
-6. Fill the fields below and save with Command-S:
+5. Enter these in the installer, or put them in a `.env` file for it to import:
 
    ```dotenv
    SIGNALWIRE_SPACE_URL=https://your-space.signalwire.com
@@ -53,11 +107,11 @@ Claude Call finds Claude Code on its own: `claude` on the PATH, or else the copy
 
 ## Tunnel and activation
 
-Configure ngrok with your own account, or use an existing Cloudflare tunnel (`CLOUDFLARED_TUNNEL_TOKEN`).
+Use your own ngrok account (put its authtoken in `NGROK_AUTHTOKEN`, unless ngrok is already signed in), or an existing Cloudflare tunnel (`CLOUDFLARED_TUNNEL_TOKEN`, with `cloudflared` installed).
 
 Set `PUBLIC_WEBHOOK_URL` to a stable HTTPS URL on your ngrok account. `scripts/start.mjs` starts both ngrok and the bridge.
 
-Before changing the voice routing for the selected number, save its previous voice handler. Set the number's **Voice** handler to a Compatibility/cXML webhook using **POST**, at:
+The installer connects your number for you. To do it by hand, save the number's previous voice handler, then set its **Voice** handler to a Compatibility/cXML webhook using **POST**, at:
 
 ```text
 https://YOUR-TUNNEL-HOST/voice/inbound
@@ -65,9 +119,12 @@ https://YOUR-TUNNEL-HOST/voice/inbound
 
 Keep messaging settings and other numbers unchanged.
 
-Once `.env` is complete, build and activate from the repository folder:
+To install by hand instead of with the installer, install Node.js 22 or later and ngrok, then fill `.env` and activate from the repository folder:
 
 ```sh
+npm ci
+npm run setup
+# fill .env
 npm run build
 npm run setup -- --activate
 ```
@@ -83,15 +140,6 @@ Activation validates `.env`, backs up every file it touches, and then:
 - loads the `com.user.claude-call` launchd service
 
 Open a new terminal and start Claude Code with `claude` as usual. Each launch shows a warning about development channels; accept it. Chats Claude Call opens itself answer that warning (and the folder trust and browser questions) automatically. Channels are a research preview: they need a claude.ai login, and Team or Enterprise orgs must turn them on.
-
-## Terminal chats, desktop app chats, and Remote Control
-
-Claude Call works with two kinds of chats on the Mac:
-
-- **Terminal chats** run as `claude` in a Terminal window on the Mac. They have Remote Control on, so they also appear in your Claude apps (claude.ai/code, the phone app) and you can read and type in them there. They're connected to Claude Call, so iMessages and calls can reach them, approvals can be answered from your phone, and `/model` and `/effort` work. `/session new` opens one of these in a new Terminal window.
-- **Desktop app chats** are the ones you start in the Claude desktop app. The app runs them itself, so Claude Call can't put iMessages into them or list them in `/sessions`. They still text you `Done` when a turn runs longer than two minutes, and Claude can still ask you questions by iMessage from them.
-
-Claude Call keeps every Terminal chat open until you delete it, and checks them once a minute. A chat that stopped (a crash, `/exit`, a closed window, or a Mac restart) is reopened with `--resume`, and a chat whose Remote Control dropped is restarted. After three restarts in an hour it stops trying and texts you. To close a chat for good, delete it in a Claude app, or text `/sessions` and then `delete` with its number. A chat that never got a message has nothing to resume, so it isn't reopened.
 
 ## Verification after activation
 
@@ -136,7 +184,7 @@ The daemon owns a private, atomically written state file. Hooks and the MCP serv
 - `/usage` shows how much of your five-hour and weekly Claude limits you've used. The numbers come from Claude Code's status line, so they update after each reply in any chat (claude.ai Pro, Max, and Ultra plans only).
 - `/model <name>` and `/effort low|medium|high|extra high|max` change the selected Terminal chat's model or effort. Claude Call types the command into that chat's Terminal window, as if you typed it (the window doesn't need to be in front, and macOS asks once to let Claude Call control Terminal). If Claude is in the middle of a turn, it types the command once the turn ends. Models are a family (`fable`, `opus`, `sonnet`, `haiku`), a family and version (`opus 5.5`), or a full ID.
 
-On a call, say things like "open a new chat," "switch to Opus 5.5 with high effort," "list my sessions," "what's the status?" or "how much usage do I have left?"
+On a call, say things like "open a new chat," "switch to Opus 5.5 with high effort," "list my sessions," "what's the status?" or "how much usage do I have left?" You can't delete a chat on a call, and the answer to an instruction you give on a call isn't texted back; read it in the chat.
 
 Inbound calls start in the chat you last chose with `/sessions`. Outbound calls start in the chat that asked the question. A new chat opened on a call becomes the chat for that call and for your iMessages. Switching chats on a call doesn't change iMessage routing. The bridge checks SignalWire's webhook signature and the caller ID.
 

@@ -30,7 +30,7 @@ const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <key>Label</key><string>${label}</string>
 <key>ProgramArguments</key><array><string>${escapeXml(process.execPath)}</string><string>${escapeXml(join(root, 'scripts/start.mjs'))}</string></array>
 <key>WorkingDirectory</key><string>${escapeXml(root)}</string>
-<key>EnvironmentVariables</key><dict><key>PATH</key><string>${escapeXml(dirname(process.execPath))}:${escapeXml(join(homedir(), '.local/bin'))}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>${escapeXml(dirname(process.execPath))}:${escapeXml(join(homedir(), '.local/bin'))}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${escapeXml(join(root, '.tools/bin'))}</string></dict>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>30</integer>
 <key>StandardOutPath</key><string>${escapeXml(join(root, 'logs/server.log'))}</string>
 <key>StandardErrorPath</key><string>${escapeXml(join(root, 'logs/server-error.log'))}</string>

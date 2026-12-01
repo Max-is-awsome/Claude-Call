@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 loadEnvFile('.env');
 const { serverConfig } = await import('../dist/src/config.js');
 const config = serverConfig();
+if (!process.env.NGROK_AUTHTOKEN) delete process.env.NGROK_AUTHTOKEN; // A blank line must not hide ngrok's saved token.
 let stopping = false, bridge, tunnel, retry;
 const stop = (code = 0) => {
   if (stopping) return;
