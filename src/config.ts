@@ -24,6 +24,7 @@ export function serverConfig() {
     PUBLIC_WEBHOOK_URL: httpsOrigin,
     BRIDGE_TOKEN: z.string().min(32),
     ELEVENLABS_API_KEY: z.string().optional(),
+    ELEVENLABS_MODEL_ID: z.preprocess(value => value || 'eleven_flash_v2_5', z.string().regex(/^[a-z0-9_]{1,60}$/)),
     ELEVENLABS_VOICE_ID: z.preprocess(value => value || 'pNInz6obpgDQGcFmaJgB', z.string().regex(/^[A-Za-z0-9_-]{1,80}$/)),
     PORT: z.coerce.number().int().min(1024).max(65535).default(3456),
     ESCALATION_TIMEOUT_SECONDS: z.coerce.number().int().min(5).max(3600).default(60),

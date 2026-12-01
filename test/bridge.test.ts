@@ -27,7 +27,7 @@ const config: Config = {
   SIGNALWIRE_API_TOKEN: 'test-token-not-real', SIGNALWIRE_SIGNING_KEY: 'test-signing-key',
   SIGNALWIRE_PHONE_NUMBER: '+12025550101', USER_PHONE_NUMBER: '+12025550102',
   OPENAI_API_KEY: 'test-not-a-key', OPENAI_REALTIME_MODEL: 'gpt-realtime', PUBLIC_WEBHOOK_URL: 'https://bridge.example.com',
-  BRIDGE_TOKEN: 'a'.repeat(64), ELEVENLABS_VOICE_ID: 'test-voice', PORT: 3456, ESCALATION_TIMEOUT_SECONDS: 60, APPROVAL_WAIT_SECONDS: 300, CLAUDE_BIN: 'claude',
+  BRIDGE_TOKEN: 'a'.repeat(64), ELEVENLABS_VOICE_ID: 'test-voice', ELEVENLABS_MODEL_ID: 'eleven_flash_v2_5', PORT: 3456, ESCALATION_TIMEOUT_SECONDS: 60, APPROVAL_WAIT_SECONDS: 300, CLAUDE_BIN: 'claude',
 };
 function tempRouter() { const dir = mkdtempSync(join(tmpdir(), 'voice-test-')); return { dir, router: new Router(join(dir, 'state.json')) }; }
 

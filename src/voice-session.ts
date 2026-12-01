@@ -52,7 +52,7 @@ export async function streamSpeech(config: Config, text: string, signal: AbortSi
   const response = await request(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(config.ELEVENLABS_VOICE_ID)}/stream?output_format=ulaw_8000`, {
     method: 'POST', redirect: 'error', signal,
     headers: { 'xi-api-key': config.ELEVENLABS_API_KEY!, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, model_id: 'eleven_flash_v2_5' }),
+    body: JSON.stringify({ text, model_id: config.ELEVENLABS_MODEL_ID }),
   });
   if (!response.ok || !response.body) throw new Error(`ElevenLabs response HTTP ${response.status}`);
   for await (const chunk of response.body) {
