@@ -737,7 +737,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     for (const session of Object.values(router.state.sessions)) {
       if (!session.keepAlive || session.terminal === false) continue;
       const conn = liveChannel(session.id);
-      const pid = conn?.pid ?? session.pids?.find(candidate => claude.alive(candidate) && currentForPid(candidate)?.id === session.id);
+      const pid = conn?.pid ?? session.pids?.find(candidate => claude.isChat(candidate) && currentForPid(candidate)?.id === session.id);
       const recent = (session.restarts ?? []).filter(at => Date.now() - at < 3_600_000);
       const state = pid ? remoteControlState(await claude.screenOf(pid)) : undefined;
       if (state === 'deleted') {

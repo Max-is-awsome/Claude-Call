@@ -80,6 +80,8 @@ Claude Call works with two kinds of chats on the Mac:
 - **Terminal chats** run as `claude` in a Terminal window on the Mac. They have Remote Control on, so they also appear in your Claude apps (claude.ai/code, the phone app) and you can read and type in them there. They're connected to Claude Call, so iMessages and calls can reach them, approvals can be answered from your phone, and `/model` and `/effort` work. `/session new` opens one of these in a new Terminal window.
 - **Desktop app chats** are the ones you start in the Claude desktop app. The app runs them itself, so Claude Call can't put iMessages into them or list them in `/sessions`. They still text you `Done` when a turn runs longer than two minutes, and Claude can still ask you questions by iMessage from them.
 
+Claude Call keeps every Terminal chat open until you delete it, and checks them once a minute. A chat that stopped (a crash, `/exit`, a closed window, or a Mac restart) is reopened with `--resume`, and a chat whose Remote Control dropped is restarted. After three restarts in an hour it stops trying and texts you. To close a chat for good, delete it in a Claude app, or text `/sessions` and then `delete` with its number. A chat that never got a message has nothing to resume, so it isn't reopened.
+
 ## Verification after activation
 
 Test these with the Mac awake and the iPhone nearby:
@@ -107,7 +109,7 @@ The daemon owns a private, atomically written state file. Hooks and the MCP serv
 
 **Reactions.** Claude can answer with 👍 for a verified routine success, 👎 for a bare no, or ❤️ for a warm acknowledgment, and sends text when there are details or caveats. `thumbs_up_imessage` with `keep_reply=true` reacts early and still sends the final answer.
 
-**Permissions.** When a live chat asks for permission, the prompt shows in Claude Code and you also get an iMessage. For Bash commands, file edits, and web fetches without anything that looks like a secret, react 👍 to allow once or 👎 to deny. Whichever answer comes first wins, in the terminal or on your phone. Reactions count for `APPROVAL_WAIT_SECONDS` (default 5 minutes). Requests that can't be shown safely just tell you to review them in Claude Code. 
+**Permissions.** When a live chat asks for permission, the prompt shows in Claude Code and you also get an iMessage. For Bash commands, file edits, and web fetches without anything that looks like a secret, react 👍 to allow once or 👎 to deny. Whichever answer comes first wins, in the terminal or on your phone. Reactions count for `APPROVAL_WAIT_SECONDS` (default 5 minutes). Requests that can't be shown safely just tell you to review them in Claude Code.
 
 **Calls.** Only questions explicitly marked urgent can trigger a call, and each gets at most one attempt. Use urgent for emergencies such as an active breakage or a major accidental deletion. Routine questions and approvals stay text-only. If a reply races with the call, the daemon hangs the call up once SignalWire returns its ID.
 
@@ -127,7 +129,7 @@ On a call, say things like "open a new chat," "switch to Opus 5.5 with high effo
 
 Inbound calls start in the chat you last chose with `/sessions`. Outbound calls start in the chat that asked the question. A new chat opened on a call becomes the chat for that call and for your iMessages. Switching chats on a call doesn't change iMessage routing. The bridge checks SignalWire's webhook signature and the caller ID.
 
-The Mac must stay awake and online. Restarting the bridge keeps event state and dial attempts but doesn't resume live calls. Calls are limited to five minutes, and outbound attempts are at least a minute apart. Event history and delivered instructions are kept for seven days; undelivered instructions are kept for review.
+The Mac must stay awake and online. If the public webhook address stops answering for three minutes, the service restarts the tunnel. If the tunnel can't start, iMessage keeps working and the tunnel is retried every 30 seconds. Run the bridge on only one computer per ngrok address: while another computer holds the address, calls go there (`logs/server-error.log` shows `ERR_NGROK_334`). Restarting the bridge keeps event state and dial attempts but doesn't resume live calls. Calls are limited to five minutes, and outbound attempts are at least a minute apart. Event history and delivered instructions are kept for seven days; undelivered instructions are kept for review.
 
 ## Maintenance
 

@@ -573,7 +573,7 @@ test('HTTP auth, preview-safe ACK, PIN-free media, and cancellation during dial'
   let finishDial: ((value: { sid: string }) => void) | undefined;
   const providers = new Providers(config);
   providers.dial = async e => { calls.push(e.id); return new Promise(resolve => { finishDial = resolve; }); };
-  providers.hangup = async sid => { hangs.push(sid); return { sid }; };
+  providers.hangup = async sid => { hangs.push(sid); };
   const bridge = createBridge(config, router, providers);
   bridge.server.listen(0, '127.0.0.1'); await once(bridge.server, 'listening');
   const address = bridge.server.address() as { port: number };
@@ -907,13 +907,21 @@ test('the watchdog keeps Terminal chats open until they are deleted', async t =>
   assert.equal(remoteControlState(deleted), 'deleted');
   assert.equal(remoteControlState(healthy), 'active');
   assert.equal(remoteControlState(`${takeover}\n  /remote-control is active · Continue here`), 'active');
+  // A healthy chat that quotes those notices (in a reply, a diff, or a log) is never restarted or closed.
+  // The input box sits between the chat and the footer.
+  const box = '\n────────\n❯ \n────────\n  ⏵⏵ auto mode on · esc to interrupt';
+  assert.equal(remoteControlState(`${deleted}${box}                    /rc`), 'active');
+  assert.equal(remoteControlState(`  grep: deleted from another device, /rc failed${box}`), undefined);
+  assert.equal(remoteControlState(`⏺ The test says "deleted from another device".${box}      /rc failed`), 'failed');
+  // Only a chat's own process counts. Terminal's process is among every chat's parents and outlives them.
+  assert.equal(new ClaudeClient().isChat(process.pid), false);
 
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const { dir, router } = tempRouter();
   const claude = new ClaudeClient();
   const screens: Record<number, string> = { 8101: takeover, 8102: deleted, 8104: healthy };
   const stopped: number[] = [], opened: string[] = [];
-  claude.alive = pid => pid in screens;
+  claude.isChat = pid => pid in screens;
   claude.screenOf = async pid => screens[pid] ?? '';
   claude.hasTranscript = async () => true;
   claude.stopChat = async pid => { stopped.push(pid); return true; };
@@ -928,7 +936,9 @@ test('the watchdog keeps Terminal chats open until they are deleted', async t =>
   try {
     const chats = { takeover: 8101, deleted: 8102, crashed: 8103, healthy: 8104 };
     for (const [id, pid] of Object.entries(chats)) {
-      router.touch(id, '/workspace', undefined, false, undefined, [pid]);
+      // 8999 stands for Terminal: still running, and recorded as a parent of every chat, the crashed one last.
+      router.touch(id, '/workspace', undefined, false, undefined, [pid, 8999]);
+      router.state.sessions[id].updatedAt += pid === 8103 ? 1 : 0;
       if (pid !== 8103) sockets.push((await openChannel(port, pid)).ws);
     }
     router.touch('removed', '/workspace', undefined, false, undefined, [8105]);
@@ -954,6 +964,14 @@ test('the watchdog keeps Terminal chats open until they are deleted', async t =>
     // Both the takeover chat (its fake screen never recovers) and the crashed chat get exactly one text.
     assert.equal(texts.filter(text => text.includes('stopped three times')).length, 2);
   } finally { sockets.forEach(ws => ws.close()); bridge.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hanging up a call that already ended is not an error', async () => {
+  const providers = new Providers(config);
+  providers.signalwire = async () => { throw new Error('SignalWire HTTP 422', { cause: '{"message":"Status Cannot update a completed call."}' }); };
+  await providers.hangup('CA1');
+  providers.signalwire = async () => { throw new Error('SignalWire HTTP 401', { cause: 'Unauthorized' }); };
+  await assert.rejects(providers.hangup('CA1'), /401/);
 });
 
 test('channel launch detection, process ancestry, and status line usage', () => {

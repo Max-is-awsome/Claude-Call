@@ -19,7 +19,7 @@ export class Providers {
       method: 'POST', headers: { Authorization: `Basic ${Buffer.from(`${c.SIGNALWIRE_PROJECT_ID}:${c.SIGNALWIRE_API_TOKEN}`).toString('base64')}`, 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams(fields), signal: AbortSignal.timeout(15000),
     });
-    if (!response.ok) throw new Error(`SignalWire HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`SignalWire HTTP ${response.status}`, { cause: await response.text().catch(() => '') });
     return response.json() as Promise<{ sid: string }>;
   }
   dial(e: BridgeEvent) {
@@ -27,5 +27,11 @@ export class Providers {
     return this.signalwire('Calls.json', { From: c.SIGNALWIRE_PHONE_NUMBER, To: c.USER_PHONE_NUMBER,
       Url: `${c.PUBLIC_WEBHOOK_URL.replace(/\/$/, '')}/voice/outbound?eventId=${e.id}`, Method: 'POST', Timeout: '30', TimeLimit: '300' });
   }
-  hangup(sid: string) { return this.signalwire(`Calls/${encodeURIComponent(sid)}.json`, { Status: 'completed' }); }
+  async hangup(sid: string) {
+    try { await this.signalwire(`Calls/${encodeURIComponent(sid)}.json`, { Status: 'completed' }); }
+    catch (error) {
+      // A call that already ended, for example because the caller hung up, needs no cleanup.
+      if (!/Cannot update a completed call/i.test(String((error as Error).cause))) throw error;
+    }
+  }
 }

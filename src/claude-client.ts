@@ -165,14 +165,16 @@ export function plainName(generated: string) {
  * Claude Code keeps running but says the server no longer reports the session.
  */
 export function remoteControlState(screen: string): 'active' | 'failed' | 'deleted' | undefined {
-  const tail = screen.slice(-4000).replace(/\s+/g, ' ');
-  const last = (...needles: string[]) => Math.max(...needles.map(needle => tail.lastIndexOf(needle)));
-  const active = last('/remote-control is active', '/rc active');
-  const deleted = last('no longer reports this session', 'deleted from another device');
-  const failed = last('/rc failed', 'Remote Control disconnected');
-  if (deleted > active) return 'deleted';
-  if (failed > active) return 'failed';
-  if (active >= 0) return 'active';
+  const tail = screen.slice(-4000);
+  const lines = tail.split('\n').filter(line => line.trim());
+  const active = tail.lastIndexOf('/remote-control is active');
+  // Only Claude Code's footer proves a failure. The chat itself can quote these notices, for example while working on this code.
+  const indicator = lines.slice(-3).flatMap(line => line.match(/\s\/rc(?: active| failed)?\s*$/)?.[0].trim() ?? []).at(-1);
+  if (indicator !== '/rc failed') return indicator || active >= 0 ? 'active' : undefined;
+  // A notice starts with Claude Code's bullet and wraps onto indented lines.
+  const notice = [...tail.matchAll(/^⏺ Remote Control disconnected.*(?:\n {2}.*)*/gm)].at(-1);
+  if (active > (notice?.index ?? tail.lastIndexOf('/rc failed'))) return 'active';
+  return /no longer reports this session|deleted from another device/.test(notice?.[0].replace(/\s+/g, ' ') ?? '') ? 'deleted' : 'failed';
 }
 
 export class ClaudeClient {
@@ -255,6 +257,14 @@ end run`, [command]).catch(() => '');
     }
   }
   alive(pid: number) { try { process.kill(pid, 0); return true; } catch { return false; } }
+  /**
+   * True while the process is a Claude Code chat connected to Claude Call. A chat's recorded parent processes
+   * include Terminal itself, which keeps running after the chat stops.
+   */
+  isChat(pid: number) {
+    try { return launchedAsChannel(execFileSync('/bin/ps', ['-ww', '-o', 'args=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })); }
+    catch { return false; }
+  }
   async screenOf(pid: number) { const tty = this.ttyOf(pid); return tty ? this.screen(tty).catch(() => '') : ''; }
   /** Ends a chat's process without typing into it (so nothing half-typed gets sent), and closes its window. */
   async stopChat(pid: number) {
