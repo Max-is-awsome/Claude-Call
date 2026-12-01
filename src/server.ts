@@ -56,6 +56,9 @@ export function createBridge(c: Config, router: Router, providers = new Provider
   const replies = new Map(Object.entries(router.state.mirroredReplies ?? {}));
   const saveReplies = () => { router.state.mirroredReplies = Object.fromEntries(replies); router.save(); };
   const activeTurns = new Map<string, string>();
+  // Hooks carry no turn ID, so a restart in the middle of a turn has to recall it from what was saved.
+  for (const session of Object.values(router.state.sessions)) if (session.completionTiming) activeTurns.set(session.id, session.completionTiming.turnId);
+  for (const [id, reply] of replies) if (reply.turnId) activeTurns.set(id, reply.turnId);
   const runningTurns = new Map<string, number>();
   // An interrupted turn fires no Stop hook, so a turn with no hook activity for ten minutes counts as idle.
   type ChannelConn = { socket: WebSocket; pid: number; channel: boolean; tty?: string };
@@ -126,10 +129,10 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     if (active || typing) claw.typing(active);
     typing = active;
   };
-  function expectReply(id: string, message: { messageId: string; text: string }, turnId?: string) {
+  function expectReply(id: string, message: { messageId: string; text: string }, turnId?: string): MirroredReply {
     const previous = replies.get(id);
     if (previous) flushFinal(id, previous);
-    const reply = { messageId: message.messageId, text: message.text.trim(), receivedAt: Date.now(), turnId };
+    const reply: MirroredReply = { messageId: message.messageId, text: message.text.trim(), receivedAt: Date.now(), turnId };
     replies.set(id, reply);
     saveReplies();
     updateTyping();
@@ -278,8 +281,12 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       return;
     }
     if (e.kind === 'approval' && !/^(y|yes|n|no)$/i.test(e.reply!)) router.queue(e.sessionId, e.reply!, e.id);
-    const turn = activeTurns.get(e.sessionId);
-    if (e.kind === 'question' && turn) expectReply(e.sessionId, message, turn);
+    if (e.kind === 'question') {
+      const turn = turnRunning(e.sessionId) ? activeTurns.get(e.sessionId) : undefined;
+      const reply = expectReply(e.sessionId, message, turn);
+      // The turn that asked already ended (the question was left waiting in the background), so the next one answers.
+      if (!turn) { reply.nextTurn = true; saveReplies(); }
+    }
     if (e.callSid) void endCalls([e.callSid]);
     console.info('[Claw] Received reply & canceled SignalWire escalation');
   }
@@ -366,8 +373,9 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     // Claude Code hooks carry no turn ID, so each submitted prompt gets one here.
     const channelTurn = pendingChannelTurns.get(id);
     if (started) pendingChannelTurns.delete(id);
+    const waiting = replies.get(id)?.nextTurn;
     const turnId = body.turnId ?? (started ? (channelTurn && Date.now() - channelTurn.at < 60_000 ? channelTurn.turnId : randomUUID())
-      : clear ? undefined : activeTurns.get(id));
+      : clear ? undefined : activeTurns.get(id) ?? (waiting ? randomUUID() : undefined));
     if (turnId) activeTurns.set(id, turnId);
     if (started) runningTurns.set(id, Date.now());
     if (final !== undefined || clear) {
@@ -406,6 +414,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     const reply = replies.get(id);
     let reactionGuidance = false;
     if (reply && turnId) {
+      if (reply.nextTurn) { reply.nextTurn = undefined; reply.turnId = turnId; saveReplies(); }
       if (prompt && reply.text === prompt.trim() && !reply.turnId) { reply.turnId = turnId; saveReplies(); }
       if (final === undefined && reply.turnId === turnId && reply.replyGuidanceTurn !== turnId && !reply.reaction) {
         reply.replyGuidanceTurn = turnId;
@@ -719,7 +728,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       submit: async reply => {
         if (callSessionId !== grant.sessionId) return { saved: false, error: 'Switch back to the original session to answer its question.' };
         router.reply(grant.eventId!, reply);
-        return { saved: true, delivery: 'The waiting MCP tool or lifecycle hook will receive this reply.' };
+        return { saved: true, delivery: 'The chat that asked will get this answer.' };
       },
       queue: (message, id) => !callSessionId || router.state.sessions[callSessionId]?.ended
         ? Promise.resolve({ delivered: false, message: 'Choose an available session before sending an instruction.' })

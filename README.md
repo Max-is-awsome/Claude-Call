@@ -4,6 +4,17 @@ Claude Call connects [Claude Code](https://code.claude.com/docs) to iMessage thr
 
 It's a port of [Codex Call](https://github.com/Max-is-awsome/Codex-Call). The phone, voice, and iMessage side is unchanged. Where Codex Call talked to the Codex app server and desktop app, Claude Call uses Claude Code [channels](https://code.claude.com/docs/en/channels) (to put texts into a live chat and answer its permission prompts), hooks, an MCP server, and the status line.
 
+## Turn off Codex Call first
+
+If a computer has run Codex Call, turn it off there. It listens for the same iMessages and calls, so it answers your texts (for example with “Queued for the next Codex lifecycle hook”) and can take the phone address. On that computer, run:
+
+```sh
+launchctl bootout "gui/$(id -u)/com.user.codex-voice-bridge"
+mv ~/Library/LaunchAgents/com.user.codex-voice-bridge.plist{,.off}
+```
+
+To disconnect the Codex app on that computer too, run `codex mcp remove voice_bridge`, remove Codex Call's commands from `~/.codex/hooks.json`, and delete the marked `codex-voice-bridge` block from `~/.codex/AGENTS.md`.
+
 ## First step: SignalWire credentials
 
 1. Open your SignalWire dashboard and select the project containing the number you want to use.
@@ -105,7 +116,7 @@ The daemon owns a private, atomically written state file. Hooks and the MCP serv
 
 **Choosing a chat.** Text `/sessions` and reply with a number, or `delete` and a number to close that chat. The list shows the Terminal chats that are open right now. The menu keeps its numbering until you choose or cancel. A new iMessage goes to the last Terminal chat that texted you, including `Done`. `Done` texts from desktop app chats don't change where your iMessages go. The bridge remembers the destination across restarts.
 
-**Delivering a text.** If the chat is in the middle of a turn, Claude reads your text at its next tool call, or when it tries to stop (it then keeps going), like steering in Codex. If the chat is idle, the text goes straight into it through the channel and starts a turn, so you see it in Terminal and in your Claude apps. Either way, the final answer comes back by iMessage and the typing indicator stays on while Claude works. If the selected Terminal chat was closed, Claude Call reopens it in Terminal with `--resume` first.
+**Delivering a text.** If the chat is in the middle of a turn, Claude reads your text at its next tool call, or when it tries to stop (it then keeps going). If the chat is idle, the text goes straight into it through the channel and starts a turn, so you see it in Terminal and in your Claude apps. Either way, the final answer comes back by iMessage and the typing indicator stays on while Claude works. If the selected Terminal chat was closed, Claude Call reopens it in Terminal with `--resume` first.
 
 **Reactions.** Claude can answer with 👍 for a verified routine success, 👎 for a bare no, or ❤️ for a warm acknowledgment, and sends text when there are details or caveats. `thumbs_up_imessage` with `keep_reply=true` reacts early and still sends the final answer.
 

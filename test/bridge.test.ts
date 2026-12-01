@@ -10,7 +10,7 @@ import WebSocket from 'ws';
 import { Router } from '../src/session-router.js';
 import { createBridge } from '../src/server.js';
 import { Providers, validSignature } from '../src/providers.js';
-import { projectRoot, type Config } from '../src/config.js';
+import { localRequest, projectRoot, type Config } from '../src/config.js';
 import { ancestorPids, handleHook } from '../src/escalate-hook.js';
 import { usageFromStatus } from '../src/statusline.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -784,6 +784,63 @@ test('an iMessage final reply survives restart and goes only to its matching tur
     if (oldPort === undefined) delete process.env.PORT; else process.env.PORT = oldPort;
     if (oldToken === undefined) delete process.env.BRIDGE_TOKEN; else process.env.BRIDGE_TOKEN = oldToken;
     live.ws.close(); bridge.close(); rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an answer texted back still gets its reply after a late answer or a restart', async () => {
+  const { dir, router } = tempRouter();
+  const texts: string[] = [];
+  let receive: (message: ClawMessage) => void;
+  class Messenger extends Claw {
+    constructor(c: Config, incoming: (message: ClawMessage) => void) { super(c, incoming); receive = incoming; }
+    get connected() { return true; }
+    typing() {}
+    async send(text: string) { texts.push(text); return { messageId: `sent-${texts.length}` }; }
+  }
+  const oldPort = process.env.PORT, oldToken = process.env.BRIDGE_TOKEN;
+  let bridge: ReturnType<typeof createBridge>;
+  const start = async (state: Router) => {
+    bridge = createBridge({ ...config, CLAW_API_KEY: 'test-key' }, state, new Providers(config), new ClaudeClient(), Messenger);
+    await once(bridge.server.listen(0, '127.0.0.1'), 'listening');
+    process.env.PORT = String((bridge.server.address() as { port: number }).port);
+    process.env.BRIDGE_TOKEN = config.BRIDGE_TOKEN;
+  };
+  // Real hooks send no turn ID.
+  const hook = (hook_event_name: string, last_assistant_message?: string) => handleHook({
+    session_id: 'chat', cwd: '/workspace', hook_event_name, last_assistant_message,
+  });
+  const settle = () => new Promise(resolve => setTimeout(resolve, 50));
+  const ask = async (key: string) => {
+    await localRequest('/events', { sessionId: 'chat', key, question: 'Ready?', kind: 'question' });
+    await settle();
+  };
+  await start(router);
+  try {
+    // Answered after the turn that asked had ended: the next turn's final reply is texted.
+    await hook('UserPromptSubmit');
+    await ask('late');
+    await hook('Stop', 'I asked you a question.');
+    receive!({ type: 'message', from: config.USER_PHONE_NUMBER, messageId: 'answer', text: 'I did it' });
+    await settle();
+    await hook('UserPromptSubmit');
+    await hook('Stop', 'It works now.');
+    await settle();
+    assert.equal(texts.at(-1), 'It works now.');
+    // The bridge restarts while a turn is working on an answer.
+    await hook('UserPromptSubmit');
+    await ask('restart');
+    receive!({ type: 'message', from: config.USER_PHONE_NUMBER, messageId: 'again', text: 'Go ahead' });
+    await settle();
+    bridge!.close();
+    await start(new Router(join(dir, 'state.json')));
+    await hook('PreToolUse');
+    await hook('Stop', 'Done after the restart.');
+    await settle();
+    assert.equal(texts.at(-1), 'Done after the restart.');
+  } finally {
+    if (oldPort === undefined) delete process.env.PORT; else process.env.PORT = oldPort;
+    if (oldToken === undefined) delete process.env.BRIDGE_TOKEN; else process.env.BRIDGE_TOKEN = oldToken;
+    bridge!.close(); rmSync(dir, { recursive: true, force: true });
   }
 });
 
