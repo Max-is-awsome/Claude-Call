@@ -15,7 +15,7 @@ import { ancestorPids, handleHook } from '../src/escalate-hook.js';
 import { usageFromStatus } from '../src/statusline.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { bridgeVoice, isPlaybackEcho, streamSpeech, waitForCallerTurn } from '../src/voice-session.js';
+import { bridgeVoice, isEchoTurn, isPlaybackEcho, streamSpeech, waitForCallerTurn } from '../src/voice-session.js';
 import { openFlux } from '../src/deepgram-flux.js';
 import { latestUsageLimit, transcriptPath } from '../src/usage-limit.js';
 import { Claw, parseClawMessage, parseClawReaction, type ClawMessage, type ClawReaction } from '../src/claw.js';
@@ -342,6 +342,17 @@ test('an explicit thumbs-up waits for the matching Claw result', async () => {
   Object.assign(claw, { socket });
   assert.equal(await claw.react('target', 'like'), true);
   assert.equal(socket.listenerCount('message'), 0);
+});
+
+test('a yes right after the call asks to confirm is never mistaken for an echo', () => {
+  const asked = 'Got it, add a dark mode toggle. Send it? Just say yes.';
+  assert.equal(isEchoTurn('Yes.', asked, true), false);
+  assert.equal(isEchoTurn('Yeah, send it', asked, true), false);
+  assert.equal(isEchoTurn('no', asked, true), false);
+  // The call's own words picked up by the phone are still ignored.
+  assert.equal(isEchoTurn('add a dark mode toggle', asked, true), true);
+  assert.equal(isEchoTurn('Got it, add a dark mode toggle. Send it?', asked, false), true);
+  assert.equal(isEchoTurn('make it blue instead', asked, false), false);
 });
 
 test('echoed notifications are rejected while short answers remain valid', () => {
