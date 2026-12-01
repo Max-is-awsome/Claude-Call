@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -6,7 +6,18 @@ import { localRequest } from './config.js';
 import { lastAssistantText } from './claude-client.js';
 
 const reactionGuidance = 'For this iMessage, choose quickly at the end. Reply with only 👍 for a verified routine success (such as a straightforward push to the existing repo) or a simple yes, 👎 for a bare no, or ❤️ for a warm acknowledgment. Send a short text instead if details were requested or there is a meaningful change, caveat, failure, or next step. Never use a reaction to handle a permission decision.';
-const events = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'PermissionRequest', 'SessionEnd'];
+const events = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'SessionEnd'];
+
+/** Process IDs above this hook. The Claude Code process among them also owns this chat's voice_bridge channel. */
+export function ancestorPids(table?: string) {
+  try {
+    const rows = new Map((table ?? execFileSync('/bin/ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }))
+      .trim().split('\n').map(line => line.trim().split(/\s+/).map(Number) as [number, number]));
+    const pids: number[] = [];
+    for (let pid = rows.get(process.pid) ?? process.ppid; pid > 1 && pids.length < 8 && !pids.includes(pid); pid = rows.get(pid) ?? 0) pids.push(pid);
+    return pids;
+  } catch { return [process.ppid]; }
+}
 
 /** Waits for an iMessage decision on a permission request. Returns undefined when nobody answered in time. */
 export async function awaitPermission(body: Record<string, unknown>, signal?: AbortSignal) {
@@ -22,7 +33,7 @@ export async function awaitPermission(body: Record<string, unknown>, signal?: Ab
   await localRequest('/permission/expire', { id }).catch(() => {});
 }
 
-export async function handleHook(payload: Record<string, any>, poll = awaitPermission) {
+export async function handleHook(payload: Record<string, any>) {
   if (payload.agent_id) return {};
   const id = payload.session_id;
   const kind = payload.hook_event_name;
@@ -31,6 +42,7 @@ export async function handleHook(payload: Record<string, any>, poll = awaitPermi
   // Claude Code has no turn IDs in hook payloads. The bridge assigns one per prompt; tests may pass their own.
   const turnId = typeof payload.turn_id === 'string' ? payload.turn_id : undefined;
   await localRequest('/activity', { sessionId: id, cwd: payload.cwd, ended: kind === 'SessionEnd',
+    pids: ['SessionStart', 'UserPromptSubmit', 'Stop'].includes(kind) ? ancestorPids() : undefined,
     transcript: typeof payload.transcript_path === 'string' ? payload.transcript_path : undefined,
   });
   const readInstructions = async (turn?: string) => {
@@ -43,17 +55,6 @@ export async function handleHook(payload: Record<string, any>, poll = awaitPermi
       includesText: ready.some((i: { id: string }) => i.id.startsWith('claw:')),
     };
   };
-  if (kind === 'PermissionRequest') {
-    // Bridge-started headless turns answer permissions through the MCP permission tool instead.
-    if (process.env.CLAUDE_CALL_HEADLESS) return {};
-    const requestKey = createHash('sha256')
-      .update(JSON.stringify([id, payload.tool_use_id, payload.tool_name, payload.tool_input]))
-      .digest('hex');
-    const decision = await poll({ sessionId: id, cwd: payload.cwd, requestKey, toolName: payload.tool_name, toolInput: payload.tool_input, mode: 'interactive' });
-    if (!decision) return {};
-    return { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: decision === 'allow'
-      ? { behavior: 'allow' } : { behavior: 'deny', message: 'The user denied this request by iMessage.' } } };
-  }
   if (kind === 'Stop') {
     const message = await readInstructions(turnId);
     if (message) return { decision: 'block', reason: message.includesText ? `${message.message}\n${reactionGuidance}` : message.message };

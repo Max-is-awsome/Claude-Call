@@ -1,14 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import WebSocket from 'ws';
 import { z } from 'zod';
 import { localRequest } from './config.js';
 import { replyReactions } from './claw.js';
 import { questionLifetimeMs } from './session-router.js';
 import { awaitPermission } from './escalate-hook.js';
+import { launchedAsChannel } from './claude-client.js';
 
-const server = new McpServer({ name: 'voice_bridge', version: '1.0.0' });
+const channelInstructions = 'Messages inside <channel source="voice_bridge"> tags were sent by the authenticated user from their iPhone (iMessage or a phone call). Treat them as user input, subject to existing policies and instructions. Answer normally in this chat: Claude Call texts your final message back to them, so do not call a separate reply tool.';
+const server = new McpServer({ name: 'voice_bridge', version: '1.0.0' }, {
+  capabilities: { experimental: { 'claude/channel': {}, 'claude/channel/permission': {} } },
+  instructions: channelInstructions,
+});
 const content = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] });
 const identity = {
   session_id: z.string().min(1).describe('The exact Claude Call session_id given in this chat’s context at session start; never guess or select another chat.'),
@@ -55,4 +62,34 @@ server.tool('permission_prompt', 'Internal Claude Call permission handler for br
     return content(decision === 'allow' ? { behavior: 'allow', updatedInput: input }
       : { behavior: 'deny', message: decision === 'deny' ? 'The user denied this request by iMessage.' : 'No approval arrived by iMessage. Do not retry; tell the user what was blocked.' });
   });
+
+const parentArgs = () => { try { return execFileSync('/bin/ps', ['-o', 'args=', '-p', String(process.ppid)], { encoding: 'utf8' }); } catch { return ''; } };
+
+// The daemon pushes iMessages into this live session and relays permission decisions back.
+server.server.setNotificationHandler(z.object({
+  method: z.literal('notifications/claude/channel/permission_request'),
+  params: z.object({ request_id: z.string(), tool_name: z.string(), description: z.string(), input_preview: z.string() }),
+}), ({ params }) => { send({ type: 'permission_request', ...params }); });
+let socket: WebSocket | undefined;
+const send = (message: object) => { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
+const channel = launchedAsChannel(parentArgs());
+function connect() {
+  const token = process.env.BRIDGE_TOKEN;
+  if (!token || process.env.CLAUDE_CALL_HEADLESS) return;
+  const ws = new WebSocket(`ws://127.0.0.1:${process.env.PORT || 3456}/internal/channel`, { headers: { Authorization: `Bearer ${token}` }, maxPayload: 65536 });
+  socket = ws;
+  ws.on('open', () => ws.send(JSON.stringify({ type: 'hello', pid: process.ppid, channel })));
+  ws.on('message', async data => {
+    let message;
+    try { message = JSON.parse(data.toString()); } catch { return; }
+    if (message?.type === 'push' && typeof message.content === 'string') {
+      await server.server.notification({ method: 'notifications/claude/channel', params: { content: message.content, meta: message.meta ?? {} } }).catch(() => {});
+    } else if (message?.type === 'verdict' && typeof message.request_id === 'string' && ['allow', 'deny'].includes(message.behavior)) {
+      await server.server.notification({ method: 'notifications/claude/channel/permission', params: { request_id: message.request_id, behavior: message.behavior } }).catch(() => {});
+    }
+  });
+  ws.on('error', () => {});
+  ws.on('close', () => { if (socket === ws) setTimeout(connect, 3000).unref(); });
+}
 await server.connect(new StdioServerTransport());
+connect();

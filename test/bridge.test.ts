@@ -11,14 +11,15 @@ import { Router } from '../src/session-router.js';
 import { createBridge } from '../src/server.js';
 import { Providers, validSignature } from '../src/providers.js';
 import { projectRoot, type Config } from '../src/config.js';
-import { handleHook } from '../src/escalate-hook.js';
+import { ancestorPids, awaitPermission, handleHook } from '../src/escalate-hook.js';
+import { usageFromStatus } from '../src/statusline.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { bridgeVoice, isPlaybackEcho, streamSpeech, waitForCallerTurn } from '../src/voice-session.js';
 import { openFlux } from '../src/deepgram-flux.js';
 import { latestUsageLimit, transcriptPath } from '../src/usage-limit.js';
 import { Claw, parseClawMessage, parseClawReaction, type ClawMessage, type ClawReaction } from '../src/claw.js';
-import { ClaudeClient, describeTranscript, lastAssistantText, matchModel } from '../src/claude-client.js';
+import { ClaudeClient, describeTranscript, lastAssistantText, launchedAsChannel, matchModel } from '../src/claude-client.js';
 import { reviewableRequest } from '../src/server.js';
 
 const config: Config = {
@@ -26,7 +27,7 @@ const config: Config = {
   SIGNALWIRE_API_TOKEN: 'test-token-not-real', SIGNALWIRE_SIGNING_KEY: 'test-signing-key',
   SIGNALWIRE_PHONE_NUMBER: '+12025550101', USER_PHONE_NUMBER: '+12025550102',
   OPENAI_API_KEY: 'test-not-a-key', OPENAI_REALTIME_MODEL: 'gpt-realtime', PUBLIC_WEBHOOK_URL: 'https://bridge.example.com',
-  BRIDGE_TOKEN: 'a'.repeat(64), ELEVENLABS_VOICE_ID: 'test-voice', PORT: 3456, ESCALATION_TIMEOUT_SECONDS: 60, APPROVAL_WAIT_SECONDS: 60, CLAUDE_BIN: 'claude',
+  BRIDGE_TOKEN: 'a'.repeat(64), ELEVENLABS_VOICE_ID: 'test-voice', PORT: 3456, ESCALATION_TIMEOUT_SECONDS: 60, APPROVAL_WAIT_SECONDS: 300, CLAUDE_BIN: 'claude',
 };
 function tempRouter() { const dir = mkdtempSync(join(tmpdir(), 'voice-test-')); return { dir, router: new Router(join(dir, 'state.json')) }; }
 
@@ -170,13 +171,19 @@ test('ordinary iMessage follow-ups are queued with no open question and deduplic
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('the session menu keeps its numbering and reactions return to the originating approval', async () => {
+async function openChannel(port: number, pid: number, channel = true) {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/internal/channel`, { headers: { Authorization: `Bearer ${config.BRIDGE_TOKEN}` } });
+  const received: any[] = [];
+  ws.on('message', data => received.push(JSON.parse(data.toString())));
+  await once(ws, 'open');
+  ws.send(JSON.stringify({ type: 'hello', pid, channel }));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  return { ws, received };
+}
+
+test('the session menu lists live chats, keeps its numbering, and texts go straight into them', async () => {
   const { dir, router } = tempRouter();
   const claude = new ClaudeClient();
-  const first = { id: 'first', title: 'First chat', cwd: '/workspace' };
-  const second = { id: 'second', title: 'Second chat', cwd: '/workspace' };
-  let choices = [first, second];
-  claude.sessions = async () => choices;
   const deliveries: string[][] = [], texts: string[] = [];
   claude.deliverText = async (id, text) => { deliveries.push([id, text]); return {}; };
   let receive: (message: ClawMessage) => void;
@@ -188,48 +195,71 @@ test('the session menu keeps its numbering and reactions return to the originati
     async send(message: string) { texts.push(message); }
   }
   const bridge = createBridge(config, router, new Providers(config), claude, Messenger);
-  const settle = () => new Promise(resolve => setImmediate(resolve));
+  await once(bridge.server.listen(0, '127.0.0.1'), 'listening');
+  const port = (bridge.server.address() as { port: number }).port;
+  const settle = () => new Promise(resolve => setTimeout(resolve, 30));
   const send = async (text: string, messageId: string) => {
     receive!({ type: 'message', from: config.USER_PHONE_NUMBER, text, messageId });
     await settle();
   };
+  const sockets: WebSocket[] = [];
   try {
+    await send('/usage', 'usage-early');
+    assert.match(texts.at(-1)!, /don’t have your Claude usage yet/);
+    await fetch(`http://127.0.0.1:${port}/internal/usage`, { method: 'POST',
+      headers: { Authorization: `Bearer ${config.BRIDGE_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ fiveHour: 12.4, weekly: 42 }) });
     await send('/usage', 'usage-report');
     await send('/usage', 'usage-report');
-    assert.equal(texts.length, 1);
-    assert.match(texts.at(-1)!, /Run \/usage in Claude Code/);
-    assert.equal(router.selected(), undefined);
+    assert.equal(texts.filter(text => text.startsWith('Claude usage')).length, 1);
+    assert.equal(texts.at(-1), 'Claude usage\n5-hour limit: 12% used\nWeekly limit: 42% used');
+
+    router.touch('first', '/workspace', undefined, false, undefined, [5001, 77]);
+    router.state.sessions.first.title = 'First chat';
+    router.touch('second', '/workspace', undefined, false, undefined, [5002, 77]);
+    router.state.sessions.second.title = 'Second chat';
+    router.touch('closed', '/workspace', undefined, false, undefined, [5003]);
+    router.touch('desktop', '/workspace', undefined, false, undefined, [5004]);
+    const first = await openChannel(port, 5001), second = await openChannel(port, 5002);
+    const desktop = await openChannel(port, 5004, false);
+    sockets.push(first.ws, second.ws, desktop.ws);
     await send('/sessions', 'menu');
-    assert.match(texts.at(-1)!, /1\. First chat\n2\. Second chat/);
+    assert.equal(texts.at(-1), '1. First chat\n2. Second chat\n\nReply with a number to switch, or cancel.');
     assert.deepEqual(new Router(join(dir, 'state.json')).state.sessionMenu, ['first', 'second']);
-    choices = [second, first];
+    first.ws.close(); await settle();
+    const reopened = await openChannel(port, 5001);
+    sockets.push(reopened.ws);
     await send('2', 'selection');
+    assert.equal(texts.at(-1), 'Switched to Second chat.');
     assert.equal(new Router(join(dir, 'state.json')).selected()?.id, 'second');
-    const changes: string[][] = [];
-    claude.setModel = async (id, input) => { changes.push([id, input]); return 'Opus 5.5'; };
+
     await send('/model opus 5.5', 'model-selection');
-    await send('/model opus 5.5', 'model-selection');
-    assert.deepEqual(changes, [['second', 'opus 5.5']]);
-    assert.equal(texts.at(-1), 'Model set to Opus 5.5 for the next turn started from your phone.');
-    claude.setEffort = async (id, effort) => { changes.push([id, effort]); return true; };
-    await send('/effort low', 'effort-low');
-    assert.equal(texts.at(-1), 'Effort set to low for the next turn started from your phone.');
-    await send('/effort extra high', 'effort-extra-high');
-    await send('/effort max', 'effort-max');
-    assert.deepEqual(changes.slice(1), [['second', 'low'], ['second', 'xhigh'], ['second', 'max']]);
+    assert.match(texts.at(-1)!, /doesn’t let other apps change a running chat’s model\. Type \/model opus 5\.5 in that chat/);
     await send('/effort ultra', 'effort-ultra');
     assert.equal(texts.at(-1), 'Use /effort followed by low, medium, high, extra high, or max.');
-    router.touch(first.id, first.cwd);
+
     await send('2', 'ordinary-number');
-    assert.deepEqual(deliveries, [['second', '2']]);
-    const event = router.create(first.id, 'permission:7', 'npm test', 'approval', 60).event;
+    assert.deepEqual(second.received, [{ type: 'push', content: '2', meta: { message_id: 'claw_ordinary_number' } }]);
+    assert.deepEqual(deliveries, []);
+    // The pushed message starts a turn whose final answer goes back by iMessage.
+    const turn = await fetch(`http://127.0.0.1:${port}/internal/turn-text`, { method: 'POST',
+      headers: { Authorization: `Bearer ${config.BRIDGE_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'second', started: true, prompt: '2' }) }).then(r => r.json());
+    assert.equal(router.state.mirroredReplies?.second.turnId, turn.turnId);
+    // While that turn runs, the next text waits for a hook instead of starting another turn.
+    const before = texts.length;
+    await send('Also run the tests', 'while-busy');
+    assert.equal(second.received.length, 1);
+    assert.deepEqual(router.pending('second').map(i => i.text), ['Also run the tests']);
+    assert.equal(texts.length, before);
+
+    const event = router.create('first', 'permission:7', 'npm test', 'approval', 60).event;
     event.approvalCommand = 'npm test';
     event.clawMessageId = 'approval-guid';
     const reaction = { type: 'reaction' as const, from: config.USER_PHONE_NUMBER, messageId: 'approval-guid', reactionType: 'dislike' as const };
     react!(reaction); react!(reaction);
     await settle();
     assert.equal(event.decision, 'deny');
-    assert.equal(router.selected()?.id, 'second');
+
     const createdIn: (string | undefined)[] = [];
     claude.startSession = async cwd => {
       createdIn.push(cwd);
@@ -242,7 +272,10 @@ test('the session menu keeps its numbering and reactions return to the originati
     assert.equal(new Router(join(dir, 'state.json')).textTarget()?.id, 'created-chat');
     await send('First instruction', 'new-session-first-text');
     assert.deepEqual(deliveries.at(-1), ['created-chat', 'First instruction']);
-  } finally { bridge.close(); rmSync(dir, { recursive: true, force: true }); }
+    claude.setModel = async () => 'Opus 5.5';
+    await send('/model opus 5.5', 'model-for-new');
+    assert.equal(texts.at(-1), 'Model set to Opus 5.5 for the next turn started from your phone.');
+  } finally { sockets.forEach(ws => ws.close()); bridge.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('an explicit thumbs-up waits for the matching Claw result', async () => {
@@ -577,7 +610,7 @@ test('hooks deliver queued instructions and give the chat its session identity',
     assert.match(continuation.reason!, /blue version/);
     assert.equal(router.pending('hook-session').length, 0);
     const approvalInput = { ...identity, hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'example-command' } };
-    assert.deepEqual(await handleHook(approvalInput, async () => undefined), {});
+    assert.deepEqual(await handleHook(approvalInput), {});
     await bridge.tick();
     assert.equal(Object.values(router.state.events).some(event => event.kind === 'approval'), false);
   } finally {
@@ -602,6 +635,7 @@ test('an iMessage final reply survives restart and goes only to its matching tur
   }
   const claude = new ClaudeClient();
   claude.deliverText = async () => ({ turnId: 'phone-turn' });
+  claude.hasTranscript = async () => true;
   claude.sessions = async () => [{ id: 'chat', cwd: '/workspace', title: 'Chat' }];
   let bridge = createBridge(config, router, new Providers(config), claude, Messenger);
   await once(bridge.server.listen(0, '127.0.0.1'), 'listening');
@@ -696,7 +730,7 @@ test('an iMessage final reply survives restart and goes only to its matching tur
   }
 });
 
-test('permission prompts wait for an iMessage reaction and fall back to Claude Code', async () => {
+test('live permission prompts are relayed to iMessage and a reaction answers them', async () => {
   const { dir, router } = tempRouter();
   const texts: string[] = [];
   let react: (reaction: ClawReaction) => void;
@@ -705,52 +739,94 @@ test('permission prompts wait for an iMessage reaction and fall back to Claude C
     constructor(c: Config, incoming: (message: ClawMessage) => void, reaction?: typeof react) { super(c, incoming, reaction); react = reaction!; }
     async send(message: string) { texts.push(message); return { messageId: `alert-${++sent}` }; }
   }
-  const bridge = createBridge({ ...config, CLAW_API_KEY: 'test-key', APPROVAL_WAIT_SECONDS: 5 }, router, new Providers(config), new ClaudeClient(), Messenger);
-  bridge.server.listen(0, '127.0.0.1'); await once(bridge.server, 'listening');
+  const bridge = createBridge({ ...config, CLAW_API_KEY: 'test-key' }, router, new Providers(config), new ClaudeClient(), Messenger);
+  await once(bridge.server.listen(0, '127.0.0.1'), 'listening');
+  const port = (bridge.server.address() as { port: number }).port;
+  const settle = () => new Promise(resolve => setTimeout(resolve, 40));
+  const sockets: WebSocket[] = [];
+  try {
+    router.touch('chat', '/workspace', undefined, false, undefined, [6001]);
+    const live = await openChannel(port, 6001);
+    sockets.push(live.ws);
+    const ask = (request_id: string, tool_name: string, input_preview: string) =>
+      live.ws.send(JSON.stringify({ type: 'permission_request', request_id, tool_name, description: 'Run shell command', input_preview }));
+
+    ask('abcde', 'Bash', JSON.stringify({ command: 'npm test' }));
+    await settle();
+    assert.equal(texts.at(-1), 'Quick approval check\nnpm test\n\nReact 👍 to approve once or 👎 to deny.');
+    const event = Object.values(router.state.events)[0];
+    assert.equal(event.dueAt - event.createdAt, 300_000);
+    react!({ type: 'reaction', from: config.USER_PHONE_NUMBER, messageId: 'alert-1', reactionType: 'like' });
+    await settle();
+    assert.deepEqual(live.received, [{ type: 'verdict', request_id: 'abcde', behavior: 'allow' }]);
+
+    // A preview cut short still yields the file path.
+    ask('fghij', 'Write', '{"file_path": "/workspace/a.ts", "content": "export const a = 1;\\nexport con');
+    await settle();
+    assert.match(texts.at(-1)!, /Write \/workspace\/a\.ts/);
+    react!({ type: 'reaction', from: config.USER_PHONE_NUMBER, messageId: 'alert-2', reactionType: 'dislike' });
+    await settle();
+    assert.deepEqual(live.received.at(-1), { type: 'verdict', request_id: 'fghij', behavior: 'deny' });
+
+    ask('kmnop', 'Bash', JSON.stringify({ command: 'export TOKEN=abc' }));
+    await settle();
+    assert.equal(texts.at(-1), 'Quick approval check\nClaude Code wants to use Bash.\n\nReview it in Claude Code.');
+    react!({ type: 'reaction', from: config.USER_PHONE_NUMBER, messageId: 'alert-3', reactionType: 'like' });
+    await settle();
+    assert.deepEqual(live.received.slice(2), []);
+    await bridge.tick();
+    assert.equal(Object.values(router.state.events).some(e => e.callAttempted), false);
+
+    // Requests from processes that aren't live channels, or with malformed IDs, are ignored.
+    const plain = await openChannel(port, 6002, false);
+    sockets.push(plain.ws);
+    router.touch('plain', '/workspace', undefined, false, undefined, [6002]);
+    plain.ws.send(JSON.stringify({ type: 'permission_request', request_id: 'qrstu', tool_name: 'Bash', description: '', input_preview: '{}' }));
+    ask('BAD', 'Bash', '{}');
+    await settle();
+    assert.equal(texts.length, 3);
+    const stranger = new WebSocket(`ws://127.0.0.1:${port}/internal/channel`, { headers: { Authorization: 'Bearer wrong' } });
+    await once(stranger, 'error');
+  } finally {
+    sockets.forEach(ws => ws.close());
+    bridge.close(); rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('headless bridge turns get iMessage approvals through the permission tool endpoint', async () => {
+  const { dir, router } = tempRouter();
+  const texts: string[] = [];
+  let react: (reaction: ClawReaction) => void;
+  class Messenger extends Claw {
+    constructor(c: Config, incoming: (message: ClawMessage) => void, reaction?: typeof react) { super(c, incoming, reaction); react = reaction!; }
+    async send(message: string) { texts.push(message); return { messageId: 'headless-alert' }; }
+  }
+  const bridge = createBridge({ ...config, CLAW_API_KEY: 'test-key' }, router, new Providers(config), new ClaudeClient(), Messenger);
+  await once(bridge.server.listen(0, '127.0.0.1'), 'listening');
   const previousPort = process.env.PORT, previousToken = process.env.BRIDGE_TOKEN;
   process.env.PORT = String((bridge.server.address() as { port: number }).port);
   process.env.BRIDGE_TOKEN = config.BRIDGE_TOKEN;
-  const settle = () => new Promise(resolve => setTimeout(resolve, 50));
   try {
-    const input = { session_id: 'permission-chat', cwd: '/workspace', hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'one' };
-    const approved = handleHook(input);
-    await settle();
-    assert.match(texts.at(-1)!, /Quick approval check\nnpm test\n\nReact 👍 to approve once or 👎 to deny\./);
-    const event = Object.values(router.state.events)[0];
-    assert.equal(event.key.startsWith('permission:'), true);
-    react!({ type: 'reaction', from: config.USER_PHONE_NUMBER, messageId: 'alert-1', reactionType: 'like' });
-    assert.deepEqual(await approved, { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } });
-
-    const secret = handleHook({ ...input, tool_use_id: 'two', tool_input: { command: 'export TOKEN=abc' } });
-    await settle();
-    assert.match(texts.at(-1)!, /Claude Code wants to use Bash\.\n\nReview it in Claude Code\./);
-    assert.doesNotMatch(texts.at(-1)!, /TOKEN/);
-    const fallback = Object.values(router.state.events).find(e => e.clawMessageId === 'alert-2')!;
-    assert.equal(fallback.approvalCommand, undefined);
-    react!({ type: 'reaction', from: config.USER_PHONE_NUMBER, messageId: 'alert-2', reactionType: 'like' });
-    assert.equal(fallback.decision, null);
-    await bridge.tick();
-    assert.equal(fallback.callAttempted, false);
-    // Nobody answers: the hook returns nothing so the terminal prompt appears, and a late reaction is refused.
-    assert.deepEqual(await secret, {});
-    assert.equal(fallback.cancelled, true);
-
-    const denied = handleHook({ ...input, tool_use_id: 'three', tool_name: 'Write', tool_input: { file_path: '/workspace/a.ts' } });
-    await settle();
-    assert.match(texts.at(-1)!, /Write \/workspace\/a\.ts/);
-    react!({ type: 'reaction', from: config.USER_PHONE_NUMBER, messageId: 'alert-3', reactionType: 'dislike' });
-    assert.equal((await denied).hookSpecificOutput?.decision?.behavior, 'deny');
-
-    const late = handleHook({ ...input, tool_use_id: 'four' }, async () => undefined);
-    assert.deepEqual(await late, {});
-    process.env.CLAUDE_CALL_HEADLESS = '1';
-    let polled = false;
-    assert.deepEqual(await handleHook({ ...input, tool_use_id: 'five' }, async () => { polled = true; return 'allow'; }), {});
-    assert.equal(polled, false);
+    const decision = awaitPermission({ sessionId: 'bridge-chat', cwd: '/workspace', requestKey: 'a'.repeat(64), toolName: 'Bash', toolInput: { command: 'ls' }, mode: 'headless' });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.match(texts.at(-1)!, /\nls\n/);
+    react!({ type: 'reaction', from: config.USER_PHONE_NUMBER, messageId: 'headless-alert', reactionType: 'like' });
+    assert.equal(await decision, 'allow');
   } finally {
-    delete process.env.CLAUDE_CALL_HEADLESS;
     if (previousPort === undefined) delete process.env.PORT; else process.env.PORT = previousPort;
     if (previousToken === undefined) delete process.env.BRIDGE_TOKEN; else process.env.BRIDGE_TOKEN = previousToken;
     bridge.close(); rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('channel launch detection, process ancestry, and status line usage', () => {
+  assert.equal(launchedAsChannel('/usr/local/bin/claude --dangerously-load-development-channels server:voice_bridge'), true);
+  assert.equal(launchedAsChannel('claude --channels plugin:telegram@claude-plugins-official server:voice_bridge --model opus'), true);
+  assert.equal(launchedAsChannel('claude --model opus'), false);
+  assert.equal(launchedAsChannel('claude -p --resume x'), false);
+  const table = `${process.pid} 500\n500 400\n400 300\n300 1\n`;
+  assert.deepEqual(ancestorPids(table), [500, 400, 300]);
+  assert.deepEqual(usageFromStatus({ rate_limits: { five_hour: { used_percentage: 23.5 }, seven_day: { used_percentage: 41.2 } } }), { fiveHour: 23.5, weekly: 41.2 });
+  assert.deepEqual(usageFromStatus({ rate_limits: { seven_day: { used_percentage: 3 } } }), { fiveHour: undefined, weekly: 3 });
+  assert.equal(usageFromStatus({ model: {} }), undefined);
 });

@@ -33,6 +33,11 @@ export function matchModel(input: string, catalog = modelFamilies): CatalogModel
   return { model: `claude-${family.model}-${version.replace('.', '-')}`, displayName: `${family.displayName} ${version}` };
 }
 
+/** Claude Code only registers voice_bridge as a channel when it was started with the channel flag. */
+export function launchedAsChannel(args: string) {
+  return /--(?:dangerously-load-development-channels|channels)(?:=|\s+)(?:\S+\s+)*?server:voice_bridge\b/.test(args);
+}
+
 export class DeliveryError extends Error {
   constructor(public uncertain: boolean) { super(uncertain ? 'Delivery is uncertain' : 'Chat is unavailable'); }
 }
@@ -115,6 +120,7 @@ export class ClaudeClient {
     renameSync(`${this.settingsPath}.tmp`, this.settingsPath);
   }
   busy(id: string) { return this.running.has(id); }
+  async hasTranscript(id: string) { return uuid.test(id) && !!(await this.transcriptFor(id)); }
   private async transcripts() {
     const files: { file: string; mtime: number }[] = [];
     for (const project of await readdir(this.projects).catch(() => [])) {

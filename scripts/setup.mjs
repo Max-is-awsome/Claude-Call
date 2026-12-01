@@ -19,11 +19,10 @@ chmodSync(envPath, 0o600);
 for (const directory of ['data', 'logs']) mkdirSync(join(root, directory), { recursive: true, mode: 0o700 });
 const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const command = `${shellQuote(process.execPath)} ${shellQuote(join(root, 'dist/src/escalate-hook.js'))}`;
-const approvalWait = Number(/^APPROVAL_WAIT_SECONDS=(\d+)$/m.exec(readFileSync(envPath, 'utf8'))?.[1] ?? 60);
 const hooks = { hooks: {} };
-for (const event of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PermissionRequest', 'Stop', 'SessionEnd']) {
-  const timeout = event === 'PermissionRequest' ? approvalWait + 30 : event === 'Stop' ? 30 : 10;
-  hooks.hooks[event] = [{ ...(['PreToolUse', 'PostToolUse', 'PermissionRequest'].includes(event) ? { matcher: '*' } : {}),
+for (const event of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'SessionEnd']) {
+  const timeout = event === 'Stop' ? 30 : 10;
+  hooks.hooks[event] = [{ ...(['PreToolUse', 'PostToolUse'].includes(event) ? { matcher: '*' } : {}),
     hooks: [{ type: 'command', command, timeout }] }];
 }
 writeFileSync(join(root, 'hooks.generated.json'), JSON.stringify(hooks, null, 2) + '\n');
@@ -62,6 +61,14 @@ if (process.argv.includes('--activate')) {
   settings.permissions.allow = [...new Set([...(settings.permissions.allow || []), 'mcp__voice_bridge'])];
   settings.env ??= {};
   settings.env.MCP_TOOL_TIMEOUT ??= '600000';
+  // Wrap the status line so the bridge learns plan usage for /usage; the user's own status line still renders.
+  const statusScript = join(root, 'dist/src/statusline.js');
+  const ours = `${shellQuote(process.execPath)} ${shellQuote(statusScript)}`;
+  const current = settings.statusLine?.type === 'command' ? settings.statusLine.command ?? '' : '';
+  if (!current.startsWith(ours)) {
+    const previous = current ? ` ${shellQuote(Buffer.from(current).toString('base64'))}` : '';
+    settings.statusLine = { ...(settings.statusLine ?? {}), type: 'command', command: ours + previous };
+  }
   writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 });
 
   // The CLI edits its own config file, preserving unrelated configuration.
@@ -81,6 +88,22 @@ When a consequential iMessage instruction calls for a thoughtful acknowledgment 
   const updated = bridgeBlock.test(original) ? original.replace(bridgeBlock, bridgeInstructions) : original + (original ? '\n' : '') + bridgeInstructions + '\n';
   if (updated !== original) { backup(memoryPath); writeFileSync(memoryPath, updated); }
 
+  // Live chats need the channel flag. This zsh function adds it for interactive sessions and leaves subcommands alone.
+  const zshrc = join(homedir(), '.zshrc');
+  const launcher = `# >>> claude-call >>>
+claude() {
+  case "$1" in
+    mcp|config|doctor|update|upgrade|install|plugin|plugins|auth|login|logout|setup-token|migrate-installer|agents|remote-control) command claude "$@"; return ;;
+  esac
+  for arg in "$@"; do case "$arg" in -p|--print|-v|--version|-h|--help) command claude "$@"; return ;; esac; done
+  command claude --dangerously-load-development-channels server:voice_bridge "$@"
+}
+# <<< claude-call <<<`;
+  const shellOriginal = existsSync(zshrc) ? readFileSync(zshrc, 'utf8') : '';
+  const launcherBlock = /# >>> claude-call >>>[\s\S]*?# <<< claude-call <<</;
+  const shellUpdated = launcherBlock.test(shellOriginal) ? shellOriginal.replace(launcherBlock, launcher) : shellOriginal + (shellOriginal.endsWith('\n') || !shellOriginal ? '' : '\n') + launcher + '\n';
+  if (shellUpdated !== shellOriginal) { backup(zshrc); writeFileSync(zshrc, shellUpdated); }
+
   const launchDir = join(homedir(), 'Library/LaunchAgents');
   mkdirSync(launchDir, { recursive: true });
   const destination = join(launchDir, `${label}.plist`);
@@ -88,7 +111,7 @@ When a consequential iMessage instruction calls for a thoughtful acknowledgment 
   writeFileSync(destination, plist);
   try { execFileSync('/bin/launchctl', ['bootout', `gui/${process.getuid()}/${label}`], { stdio: 'ignore' }); } catch {}
   execFileSync('/bin/launchctl', ['bootstrap', `gui/${process.getuid()}`, destination], { stdio: 'inherit' });
-  console.log('Installed the MCP server, hooks, CLAUDE.md instructions, and launchd service. Restart Claude Code so it loads them, and review the new hooks with /hooks.');
+  console.log('Installed the MCP server, hooks, status line, CLAUDE.md instructions, the claude launcher in ~/.zshrc, and the launchd service.\nOpen a new terminal and start Claude Code with `claude`. Accept the development channel warning once per launch.');
 } else {
   console.log(`Prepared private configuration: ${envPath}\nFill the blank values before activation. No service or live hooks have been installed.`);
 }

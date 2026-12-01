@@ -1,14 +1,14 @@
 import express from 'express';
 import { createServer } from 'node:http';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { WebSocketServer } from 'ws';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
 import { serverConfig, projectRoot, type Config } from './config.js';
 import { Router, questionLifetimeMs, type MirroredReply } from './session-router.js';
 import { Providers, equalSecret, validSignature, xml } from './providers.js';
-import { ClaudeClient, DeliveryError, effortLevels } from './claude-client.js';
+import { ClaudeClient, DeliveryError, describeTranscript, effortLevels, type SessionChoice } from './claude-client.js';
 import { bridgeVoice, type VoiceContext } from './voice-session.js';
 import { Claw, replyReactions, type ClawMessage, type ReplyReaction } from './claw.js';
 import { latestUsageLimit, transcriptPath } from './usage-limit.js';
@@ -18,6 +18,16 @@ const text = z.string().min(1).max(4000);
 const eventInput = z.object({ sessionId, key: z.string().min(1).max(500), question: text, kind: z.enum(['question', 'approval']), textDecision: z.boolean().optional(), urgency: z.enum(['normal', 'urgent']).optional() });
 const secretPattern = /[\r\n]|cm_live_|swapi_|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{12,}|(?:api[_-]?key|token|password|secret|authorization)\s*[:=]/i;
 /** A short, secret-free description of a permission request that can be approved by reaction, or undefined. */
+/** Permission previews are JSON-shaped text that may be cut short; recover the fields reviewableRequest needs. */
+export function previewInput(preview: string) {
+  try { return JSON.parse(preview); } catch {}
+  const input: Record<string, string> = {};
+  for (const key of ['command', 'file_path', 'notebook_path', 'url']) {
+    const match = preview.match(new RegExp(`"${key}"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*")`));
+    if (match) try { input[key] = JSON.parse(match[1]); } catch {}
+  }
+  return input;
+}
 export function reviewableRequest(tool: string, input: unknown) {
   const i = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
   const field = tool === 'Bash' ? i.command : ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(tool) ? i.file_path ?? i.notebook_path
@@ -27,7 +37,7 @@ export function reviewableRequest(tool: string, input: unknown) {
   if (!value || value.length > 600 || secretPattern.test(value)) return;
   return tool === 'Bash' ? value : `${tool} ${value}`;
 }
-const activityInput = z.object({ sessionId, cwd: z.string().max(4096), summary: z.string().max(4000).optional(), ended: z.boolean().optional(), cancel: z.boolean().optional(), transcript: z.string().max(4096).optional() });
+const activityInput = z.object({ sessionId, cwd: z.string().max(4096), pids: z.array(z.number().int().positive()).max(16).optional(), summary: z.string().max(4000).optional(), ended: z.boolean().optional(), cancel: z.boolean().optional(), transcript: z.string().max(4096).optional() });
 
 export function createBridge(c: Config, router: Router, providers = new Providers(c), claude = new ClaudeClient(c.CLAUDE_BIN, undefined, resolve(projectRoot, 'data/claude-settings.json')), Messenger = Claw) {
   const startedAt = Date.now();
@@ -47,6 +57,24 @@ export function createBridge(c: Config, router: Router, providers = new Provider
   const activeTurns = new Map<string, string>();
   const runningTurns = new Map<string, number>();
   // An interrupted turn fires no Stop hook, so a turn with no hook activity for ten minutes counts as idle.
+  type ChannelConn = { socket: WebSocket; pid: number; channel: boolean };
+  const channels = new Set<ChannelConn>();
+  const relays = new Map<string, { conn: ChannelConn; requestId: string }>();
+  const pendingChannelTurns = new Map<string, { turnId: string; at: number }>();
+  // Each Claude Code process starts its own voice_bridge server; hooks report the same process among their ancestors.
+  const sessionForPid = (pid: number) => Object.values(router.state.sessions)
+    .filter(session => !session.ended && session.pids?.includes(pid)).sort((a, b) => b.updatedAt - a.updatedAt)[0];
+  const liveChannel = (id: string) => [...channels].find(conn => conn.channel && sessionForPid(conn.pid)?.id === id);
+  async function liveSessions(): Promise<SessionChoice[]> {
+    const live = new Map<string, SessionChoice>();
+    for (const conn of channels) {
+      const session = conn.channel ? sessionForPid(conn.pid) : undefined;
+      if (!session || live.has(session.id)) continue;
+      const described = session.transcript ? await describeTranscript(session.transcript).catch(() => undefined) : undefined;
+      live.set(session.id, { id: session.id, cwd: session.cwd, title: described?.title ?? session.title ?? basename(session.cwd) });
+    }
+    return [...live.values()];
+  }
   const turnRunning = (id: string) => claude.busy(id) || (runningTurns.has(id) && Date.now() - (router.state.sessions[id]?.updatedAt ?? 0) < 600_000);
   let typing = false;
   const updateTyping = () => {
@@ -93,7 +121,10 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       };
       if (usage) {
         remember();
-        await claw.send('Claude Code doesn’t share plan usage with other apps. Run /usage in Claude Code to see it.');
+        const limits = router.state.usage;
+        if (!limits) { await claw.send('I don’t have your Claude usage yet. It updates after Claude Code’s next reply.'); return; }
+        const format = (percent: number | undefined) => percent === undefined ? 'unavailable' : `${Math.round(percent)}% used`;
+        await claw.send(`Claude usage\n5-hour limit: ${format(limits.fiveHour)}\nWeekly limit: ${format(limits.weekly)}`);
       } else if (start) {
         // Claim the incoming message first. A timed-out create may have succeeded.
         remember();
@@ -107,6 +138,11 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         remember();
         const selected = router.textTarget();
         if (!selected || selected.ended) { await claw.send('Choose a session with /sessions first.'); return; }
+        const knownEffort = Object.hasOwn(effortLevels, (effort?.[1] ?? '').trim().toLowerCase().replace(/\s+/g, ' '));
+        if (liveChannel(selected.id) && (!effort || knownEffort)) {
+          await claw.send(`Claude Code doesn’t let other apps change a running chat’s ${effort ? 'effort' : 'model'}. Type ${input} in that chat on your Mac.`);
+          return;
+        }
         if (effort) {
           const level = (effort[1] ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
           if (!Object.hasOwn(effortLevels, level)) {
@@ -127,7 +163,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         await claw.send(name ? `Model set to ${name} for the next turn started from your phone.` : 'I couldn’t match that model name. Try fable, opus, sonnet, or haiku, with an optional version.');
       } else if (list) {
         if (!menu) {
-          const available = await claude.sessions();
+          const available = await liveSessions();
           if (!available.length) { await claw.send('No Claude Code sessions are available.'); return; }
           available.forEach(choice => router.rememberSession(choice));
           router.state.sessionMenu = available.map(choice => choice.id);
@@ -147,7 +183,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       } else {
         const target = menu![Number(input) - 1];
         if (!target) { await claw.send('That number isn’t in the menu. Reply with a listed number or cancel.'); return; }
-        const available = await claude.sessions();
+        const available = await liveSessions();
         const choice = available.find(session => session.id === target);
         if (!choice) { await claw.send('That session is unavailable. Choose another number or cancel and reopen /sessions.'); return; }
         router.select(choice);
@@ -162,13 +198,15 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       const target = router.textTarget();
       if (!message.replyTo && target?.ended) {
         // A Claude Code process can end while its chat remains available to resume.
-        const available = await claude.sessions().catch(() => []);
+        const available = await liveSessions().catch(() => [] as SessionChoice[]);
         if (router.textTarget()?.id !== target.id) {
           await claw.send('The selected chat changed. Send your message again to use the new selection.');
           return;
         }
+        // A closed chat can still be resumed from its transcript; the bridge runs it in the background.
         const choice = available.find(session => session.id === target.id);
         if (choice) router.touch(choice.id, choice.cwd);
+        else if (await claude.hasTranscript(target.id)) router.touch(target.id, target.cwd);
       }
       const queued = router.followUp(message);
       if (queued) {
@@ -211,14 +249,24 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       event.reactionClaimed = true;
       const allow = reaction.reactionType === 'like';
       router.reply(event.id, allow ? 'Yes' : 'No', allow ? 'allow' : 'deny');
+      const relay = relays.get(event.id);
+      if (relay) relay.conn.socket.send(JSON.stringify({ type: 'verdict', request_id: relay.requestId, behavior: allow ? 'allow' : 'deny' }));
       if (event.callSid) void endCalls([event.callSid]);
       return;
     }
+    // A reaction to an approval that must be reviewed in Claude Code is not an answer to pass along.
+    if (event) return;
     const queued = router.recordReaction(reaction);
     if (!queued) return;
     void deliver(queued.sessionId, queued.text, queued.id).then(result => {
       console.info('[Claw] Reaction', result.delivered ? 'started in Claude Code' : 'saved for a Claude Code hook');
     }).catch(() => console.error('[Claw] Reaction delivery failed; reaction is queued'));
+  });
+  app.post('/internal/usage', (req, res) => {
+    const percent = z.number().min(0).max(100).optional();
+    const { fiveHour, weekly } = z.object({ fiveHour: percent, weekly: percent }).parse(req.body);
+    if (fiveHour !== undefined || weekly !== undefined) { router.state.usage = { fiveHour, weekly, at: Date.now() }; router.save(); }
+    res.json({ ok: true });
   });
   app.post('/internal/status-text', async (req, res) => {
     const report = text.parse(req.body?.text);
@@ -254,7 +302,10 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     }).parse(req.body);
     const { sessionId: id, final, prompt, started, clear } = body;
     // Claude Code hooks carry no turn ID, so each submitted prompt gets one here.
-    const turnId = body.turnId ?? (started ? randomUUID() : clear ? undefined : activeTurns.get(id));
+    const channelTurn = pendingChannelTurns.get(id);
+    if (started) pendingChannelTurns.delete(id);
+    const turnId = body.turnId ?? (started ? (channelTurn && Date.now() - channelTurn.at < 60_000 ? channelTurn.turnId : randomUUID())
+      : clear ? undefined : activeTurns.get(id));
     if (turnId) activeTurns.set(id, turnId);
     if (started) runningTurns.set(id, Date.now());
     if (final !== undefined || clear) runningTurns.delete(id);
@@ -341,7 +392,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
   }
   app.post('/internal/activity', async (req, res) => {
     const a = activityInput.parse(req.body);
-    router.touch(a.sessionId, a.cwd, a.summary, a.ended, a.transcript ? transcriptPath(a.transcript, a.sessionId) : undefined);
+    router.touch(a.sessionId, a.cwd, a.summary, a.ended, a.transcript ? transcriptPath(a.transcript, a.sessionId) : undefined, a.pids);
     if (a.cancel || a.ended) await endCalls(router.cancel(a.sessionId));
     res.json({ ok: true });
   });
@@ -484,6 +535,19 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     // A running turn picks the message up at its next tool call or when it stops.
     if (turnRunning(id)) return { delivered: false, queued: true, active: true,
       message: 'Queued. The chat is working and will read it at its next step.' };
+    // A live chat started with the voice_bridge channel takes the message directly and starts a turn.
+    const conn = liveChannel(id);
+    if (conn) {
+      const turnId = randomUUID();
+      conn.socket.send(JSON.stringify({ type: 'push', content: message, meta: { message_id: instructionId.replace(/\W/g, '_').slice(0, 100) } }));
+      activeTurns.set(id, turnId);
+      runningTurns.set(id, Date.now());
+      pendingChannelTurns.set(id, { turnId, at: Date.now() });
+      const session = router.state.sessions[id];
+      if (session) session.remoteTurn = turnId;
+      router.delivered(id, [instructionId]);
+      return { delivered: true, turnId };
+    }
     // Keep hooks from consuming the same instruction during direct submission.
     queued.uncertain = true;
     queued.remote = true;
@@ -514,7 +578,34 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         : 'Saved for the next time this chat runs in Claude Code. It hasn’t received it yet.' };
     }
   }
+  const channelServer = new WebSocketServer({ noServer: true, maxPayload: 65536 });
+  const permissionRequest = z.object({ type: z.literal('permission_request'), request_id: z.string().regex(/^[a-z]{5}$/),
+    tool_name: z.string().min(1).max(200), description: z.string().max(4000), input_preview: z.string().max(60000) });
+  channelServer.on('connection', socket => {
+    const conn: ChannelConn = { socket, pid: 0, channel: false };
+    socket.on('message', data => {
+      let message;
+      try { message = JSON.parse(data.toString()); } catch { return; }
+      if (message?.type === 'hello' && Number.isInteger(message.pid) && message.pid > 1) {
+        conn.pid = message.pid; conn.channel = message.channel === true; channels.add(conn);
+        return;
+      }
+      const request = permissionRequest.safeParse(message);
+      const session = request.success && conn.channel ? sessionForPid(conn.pid) : undefined;
+      if (!request.success || !session) return;
+      const summary = reviewableRequest(request.data.tool_name, previewInput(request.data.input_preview));
+      const result = createEvent({ sessionId: session.id, key: `permission:relay:${conn.pid}:${request.data.request_id}`, kind: 'approval',
+        question: summary ?? `Claude Code wants to use ${request.data.tool_name.slice(0, 80)}.` }, summary, c.APPROVAL_WAIT_SECONDS);
+      relays.set(result.id, { conn, requestId: request.data.request_id });
+    });
+    socket.on('close', () => channels.delete(conn));
+  });
   server.on('upgrade', (req, socket, head) => {
+    if (req.url === '/internal/channel') {
+      if (!equalSecret(req.headers.authorization ?? '', `Bearer ${c.BRIDGE_TOKEN}`)) { socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); return; }
+      channelServer.handleUpgrade(req, socket, head, ws => channelServer.emit('connection', ws, req));
+      return;
+    }
     const token = req.url?.match(/^\/media-stream\/([a-f0-9]{64})$/)?.[1];
     const grant = token ? grants.get(token) : undefined;
     if (!token || !grant || grant.expires < Date.now()) { console.warn('SignalWire media upgrade rejected: invalid or expired grant'); socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); return; }
@@ -522,11 +613,17 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     console.info('SignalWire media upgrade accepted');
     let callSessionId = grant.sessionId;
     ws.handleUpgrade(req, socket, head, phone => bridgeVoice(phone, c, grant, {
+      usage: async () => {
+        const limits = router.state.usage;
+        const remaining = (used?: number) => used === undefined ? null : Math.max(0, Number((100 - used).toFixed(2)));
+        return { fiveHourPercentLeft: remaining(limits?.fiveHour), weeklyPercentLeft: remaining(limits?.weekly) };
+      },
       changeSettings: async ({ model, effort }) => {
         const id = callSessionId;
         if (!router.state.sessions[id] || router.state.sessions[id].ended) {
           return { error: 'Choose an available Claude Code session first.' };
         }
+        if (liveChannel(id)) return { error: 'Claude Code does not let other apps change a running chat’s model or effort. Tell the caller to type /model or /effort in that chat on the Mac.' };
         const value = effort ? effortLevels[effort] : undefined;
         if (model) {
           const name = await claude.setModel(id, model, value);
@@ -536,9 +633,9 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         if (!value || !await claude.setEffort(id, value)) return { error: 'That effort level is unavailable.' };
         return { effort, applies: 'next turn started from the phone' };
       },
-      sessions: async () => (await claude.sessions()).map(({id, title, cwd}) => ({ id, title, workspace: cwd, selected: id === callSessionId })),
+      sessions: async () => (await liveSessions()).map(({id, title, cwd}) => ({ id, title, workspace: cwd, selected: id === callSessionId })),
       switchSession: async (query, id, workspace) => {
-        const sessions = await claude.sessions();
+        const sessions = await liveSessions();
         const needle = query.trim().toLowerCase();
         const candidates = workspace ? sessions.filter(s => s.cwd === workspace) : sessions;
         const exact = candidates.filter(s => s.title.toLowerCase() === needle);
@@ -617,7 +714,8 @@ export function createBridge(c: Config, router: Router, providers = new Provider
   return { server, tick, startText: () => claw.start(), close: () => {
     if (typing) claw.typing(false);
     claw.stop();
-    ws.clients.forEach(client => client.terminate()); ws.close(); server.close();
+    ws.clients.forEach(client => client.terminate()); ws.close();
+    channelServer.clients.forEach(client => client.terminate()); channelServer.close(); server.close();
   } };
 }
 

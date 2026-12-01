@@ -2,7 +2,7 @@
 
 Claude Call connects [Claude Code](https://code.claude.com/docs) to iMessage through Claw Messenger and to phone calls through SignalWire. It runs as a local macOS service. Install Node.js 22 or later, the Claude Code CLI (signed in), and ngrok, then run `npm ci` and `npm run setup` from this repository to generate your private `.env`.
 
-It's a port of [Codex Call](https://github.com/Max-is-awsome/Codex-Call). The phone, voice, and iMessage side is unchanged. The Codex app-server and desktop IPC are replaced with Claude Code hooks, an MCP server, and headless `claude -p` turns.
+It's a port of [Codex Call](https://github.com/Max-is-awsome/Codex-Call). The phone, voice, and iMessage side is unchanged. Where Codex Call talked to the Codex app server and desktop app, Claude Call uses Claude Code [channels](https://code.claude.com/docs/en/channels) (to put texts into a live chat and answer its permission prompts), hooks, an MCP server, and the status line.
 
 ## First step: SignalWire credentials
 
@@ -63,13 +63,15 @@ npm run setup -- --activate
 
 Activation validates `.env`, backs up every file it touches, and then:
 
-- adds the bridge hooks (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`, `SessionEnd`) to `~/.claude/settings.json`
+- adds the bridge hooks (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SessionEnd`) to `~/.claude/settings.json`
 - allows the `mcp__voice_bridge` tools there and sets `MCP_TOOL_TIMEOUT` to 10 minutes so phone questions can wait for a reply
+- wraps your status line so the bridge can read plan usage for `/usage`. Your existing status line still shows as before.
 - registers the `voice_bridge` MCP server at user scope with `claude mcp add`
 - adds a short marked block to `~/.claude/CLAUDE.md`
+- adds a marked `claude` shell function to `~/.zshrc` that starts interactive sessions with `--dangerously-load-development-channels server:voice_bridge`
 - loads the `com.user.claude-call` launchd service
 
-Restart Claude Code afterward so it reloads hooks and MCP servers. Run `/hooks` once to review what was added.
+Open a new terminal and start Claude Code with `claude` as usual. Each launch shows a one-time warning about development channels; accept it. Channels are a research preview: they need a claude.ai login, and Team or Enterprise orgs must turn them on. Sessions in the Claude desktop app don't get the channel flag, so they can ask questions by phone but don't show up in `/sessions`.
 
 ## Verification after activation
 
@@ -79,9 +81,10 @@ Test these with the Mac awake and the iPhone nearby:
 2. In a Claude Code chat, ask Claude to ask you a question by phone. Reply in Messages and confirm the answer reaches the chat and no call follows.
 3. Leave a routine question unanswered and confirm no call follows.
 4. Ask for a test question with `urgency: urgent` and leave it unanswered. Confirm the SignalWire number calls after the timeout, then answer it on the call.
-5. Trigger a permission prompt (for example, a Bash command that isn't allowed yet). React 👍 to the iMessage and confirm the command runs.
-6. Close the chat, text an instruction, and confirm a reply comes back by iMessage.
-7. Call the SignalWire number from your iPhone, ask for status, then give a harmless instruction. Confirm the right chat gets it.
+5. Trigger a permission prompt (for example, a Bash command that isn't allowed yet). React 👍 to the iMessage and confirm the command runs and the terminal prompt closes.
+6. With a chat open and idle, text an instruction and confirm it appears in the terminal and the reply comes back by iMessage.
+7. Text `/usage` after any Claude Code reply.
+8. Call the SignalWire number from your iPhone, ask for status, then give a harmless instruction. Confirm the right chat gets it.
 
 Until those pass, live audio, iPhone delivery, and the number's capabilities are unverified.
 
@@ -89,17 +92,15 @@ Until those pass, live audio, iPhone delivery, and the number's capabilities are
 
 The daemon owns a private, atomically written state file. Hooks and the MCP server talk to it over an authenticated local HTTP API.
 
-**Session identity.** Claude Code doesn't tell the model its session ID, so the `SessionStart` hook adds it (and the workspace path) to the chat's context. The `voice_bridge` tools use those values to route questions and reactions back to the right chat.
+**Session identity.** Claude Code doesn't tell the model its session ID, so the `SessionStart` hook adds it (and the workspace path) to the chat's context. The `voice_bridge` tools use those values to route questions and reactions back to the right chat. Each Claude Code process starts its own `voice_bridge` server, which connects to the daemon; the hooks report the same process, so the daemon knows which live chat each connection belongs to.
 
-**Choosing a chat.** Text `/sessions` and reply with a number. The list comes from the transcripts in `~/.claude/projects` (newest first, using `/rename` titles when present). The menu keeps its numbering until you choose or cancel. A new iMessage goes to the last chat that texted you, including `Done`. The bridge remembers the destination across restarts.
+**Choosing a chat.** Text `/sessions` and reply with a number. The list shows the Claude Code chats that are open right now with Claude Call connected. The menu keeps its numbering until you choose or cancel. A new iMessage goes to the last chat that texted you, including `Done`. The bridge remembers the destination across restarts.
 
-**Delivering a text.** When the chosen chat is in the middle of a turn, the message is queued and Claude reads it at its next tool call or when it tries to stop (the `Stop` hook hands it over and Claude keeps going). When the chat is idle, the bridge runs one headless turn with `claude -p --resume <session-id>` in that chat's workspace. The `Stop` hook sends the final answer back by iMessage, and the typing indicator stays on while Claude works. If the headless run fails, you get a text saying so.
-
-Headless turns append to the same session, so `claude --resume` shows them. A terminal window that already has the chat open won't show them until you resume it again.
+**Delivering a text.** If the chat is in the middle of a turn, Claude reads your text at its next tool call, or when it tries to stop (it then keeps going), like steering in Codex. If the chat is idle, the text goes straight into the live chat through the channel and starts a turn there, so you see it in the terminal too. Either way, the final answer comes back by iMessage and the typing indicator stays on while Claude works. A chat that isn't open any more (or one made with `/session new`) is resumed in the background with `claude -p --resume`.
 
 **Reactions.** Claude can answer with 👍 for a verified routine success, 👎 for a bare no, or ❤️ for a warm acknowledgment, and sends text when there are details or caveats. `thumbs_up_imessage` with `keep_reply=true` reacts early and still sends the final answer.
 
-**Permissions.** When Claude Code asks for permission in an interactive chat, the `PermissionRequest` hook texts you. For Bash commands, file edits, and web fetches without anything that looks like a secret, react 👍 to allow once or 👎 to deny. If you don't react within `APPROVAL_WAIT_SECONDS` (default 60), the normal prompt appears in Claude Code and later reactions are ignored. Requests that can't be shown safely just tell you to review them in Claude Code. In headless turns the bridge started, nobody is at the terminal, so `--permission-prompt-tool` routes prompts to the same iMessage flow and waits up to nine minutes before denying.
+**Permissions.** When a live chat asks for permission, the prompt shows in Claude Code and you also get an iMessage. For Bash commands, file edits, and web fetches without anything that looks like a secret, react 👍 to allow once or 👎 to deny. Whichever answer comes first wins, in the terminal or on your phone. Reactions count for `APPROVAL_WAIT_SECONDS` (default 5 minutes). Requests that can't be shown safely just tell you to review them in Claude Code. Background turns the bridge starts use `--permission-prompt-tool` for the same iMessage flow.
 
 **Calls.** Only questions explicitly marked urgent can trigger a call, and each gets at most one attempt. Use urgent for emergencies such as an active breakage or a major accidental deletion. Routine questions and approvals stay text-only. If a reply races with the call, the daemon hangs the call up once SignalWire returns its ID.
 
@@ -111,13 +112,10 @@ Headless turns append to the same session, so `claude --resume` shows them. A te
 
 - `/sessions` (or `/session`) lists chats. Reply with a number or `cancel`.
 - `/session new` creates a chat in the current chat's workspace and selects it. Claude Code creates the transcript when your first message arrives.
-- `/model <name>` sets the model for the next turn started from your phone. Use a family (`fable`, `opus`, `sonnet`, `haiku`), a family and version (`/model opus 5.5`), or a full ID (`claude-opus-5-5`).
-- `/effort low|medium|high|extra high|max` sets effort for the next turn started from your phone.
-- `/usage` reminds you to run `/usage` in Claude Code. Claude Code doesn't expose plan usage to other programs.
+- `/usage` shows how much of your five-hour and weekly Claude limits you've used. The numbers come from Claude Code's status line, so they update after each reply in any chat (claude.ai Pro, Max, and Ultra plans only).
+- `/model <name>` and `/effort low|medium|high|extra high|max` apply to chats the bridge runs in the background. Claude Code doesn't let other programs change a live chat's model or effort, so for a live chat the bridge tells you to type `/model` or `/effort` in it. Models are a family (`fable`, `opus`, `sonnet`, `haiku`), a family and version (`opus 5.5`), or a full ID.
 
-Model and effort only apply to turns the bridge starts. They don't change a chat that's already open in a terminal.
-
-On a call, say things like "Switch to Opus 5.5 with high effort," "list my sessions," or "what's the status?" Settings apply to the chat selected on the call.
+On a call, say things like "list my sessions," "what's the status?" or "how much usage do I have left?"
 
 Inbound calls start in the chat you last chose with `/sessions`. Outbound calls start in the chat that asked the question. Switching chats on a call doesn't change iMessage routing. The bridge checks SignalWire's webhook signature and the caller ID.
 
@@ -138,11 +136,13 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.user.claude-c
 
 Logs are in `logs/`. Keys are in the mode-0600 `.env`, and state files are mode 0600. Don't share either.
 
-To uninstall, run `claude mcp remove --scope user voice_bridge`, remove this bridge's hook commands and the `mcp__voice_bridge` permission from `~/.claude/settings.json`, delete the marked `claude-call` block from `~/.claude/CLAUDE.md`, and remove the launchd plist. Backups from activation sit next to each file. Restore the saved SignalWire voice handler if you no longer want the number to answer through the bridge.
+To uninstall, run `claude mcp remove --scope user voice_bridge`, remove this bridge's hook commands, status line, and the `mcp__voice_bridge` permission from `~/.claude/settings.json`, delete the marked `claude-call` block from `~/.zshrc`, delete the marked `claude-call` block from `~/.claude/CLAUDE.md`, and remove the launchd plist. Backups from activation sit next to each file. Restore the saved SignalWire voice handler if you no longer want the number to answer through the bridge.
 
 ## References
 
+- [Claude Code channels](https://code.claude.com/docs/en/channels-reference)
 - [Claude Code hooks](https://code.claude.com/docs/en/hooks)
+- [Claude Code status line](https://code.claude.com/docs/en/statusline)
 - [Claude Code MCP](https://code.claude.com/docs/en/mcp)
 - [Claude Code headless mode](https://code.claude.com/docs/en/headless)
 - [SignalWire stream protocol](https://signalwire.com/docs/compatibility-api/cxml/reference/voice/stream)

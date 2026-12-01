@@ -9,6 +9,7 @@ const session = z.object({ id: z.string(), cwd: z.string(), updatedAt: z.number(
   transcript: z.string().optional(), alertedUsageTurn: z.string().optional(), title: z.string().optional(),
   completionTiming: z.object({ turnId: z.string(), startedAt: z.number() }).optional(),
   notifiedDoneTurn: z.string().optional(), pendingDoneTurn: z.string().optional(), remoteTurn: z.string().optional(),
+  pids: z.array(z.number()).optional(),
 });
 const event = z.object({
   id: z.string(), sessionId: z.string(), key: z.string(), question: z.string(),
@@ -33,6 +34,7 @@ const schema = z.object({ version: z.literal(1), sessions: z.record(z.string(), 
   textSessionId: z.string().optional(),
   sessionMenu: z.array(z.string()).optional(),
   handledMenuMessages: z.array(z.string()).optional(),
+  usage: z.object({ fiveHour: z.number().optional(), weekly: z.number().optional(), at: z.number() }).optional(),
 });
 export type BridgeEvent = z.infer<typeof event>;
 export const questionLifetimeMs = 9 * 60_000;
@@ -52,10 +54,10 @@ export class Router {
     writeFileSync(temp, JSON.stringify(this.state), { mode: 0o600 });
     renameSync(temp, this.path);
   }
-  touch(id: string, cwd: string, summary?: string, ended = false, transcript?: string) {
+  touch(id: string, cwd: string, summary?: string, ended = false, transcript?: string, pids?: number[]) {
     const previous = this.state.sessions[id];
     this.state.sessions[id] = { ...previous, id, cwd, summary: summary ?? previous?.summary ?? '', updatedAt: Date.now(), ended,
-      transcript: transcript ?? previous?.transcript };
+      transcript: transcript ?? previous?.transcript, pids: pids ?? previous?.pids };
     this.save();
   }
   selected() {
