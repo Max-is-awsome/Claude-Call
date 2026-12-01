@@ -4,7 +4,7 @@ import { open, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 
-export type SessionChoice = { id: string; title: string; cwd: string };
+export type SessionChoice = { id: string; title: string; cwd: string; named?: boolean };
 export const effortLevels = { low: 'low', medium: 'medium', high: 'high', 'extra high': 'xhigh', max: 'max' } as const;
 export const claudeHome = () => process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
 
@@ -81,7 +81,7 @@ export async function describeTranscript(file: string): Promise<SessionChoice | 
     }
   }
   if (!cwd) return;
-  return { id, cwd, title: cleanTitle(title || summary || prompt || '') || 'Untitled session' };
+  return { id, cwd, title: cleanTitle(title || summary || prompt || '') || 'Untitled session', ...(title ? { named: true } : {}) };
 }
 
 /** Reads the final assistant text of the latest turn from a Claude Code transcript. */
@@ -148,6 +148,7 @@ export function answerFor(screen: string): 'enter' | 'down-enter' | undefined {
   if (tail.includes('Yes, I trust this folder') && /❯\s*No, exit/.test(tail)) return 'down-enter';
   if (tail.includes('I am using this for local development') && /❯\s*1\. I am using this/.test(tail)) return 'enter';
   if (tail.includes('Try the new fullscreen renderer') && /❯\s*1\. Yes, try it/.test(tail)) return 'down-enter';
+  if (/Switch model\?|Switch effort\?|Change effort\?/.test(tail) && /❯\s*1\. Yes/.test(tail)) return 'enter';
   if (tail.includes('Claude in Chrome extension detected') && /❯\s*No, keep browser tools off/.test(tail)) return 'enter';
 }
 
@@ -175,7 +176,16 @@ export class ClaudeClient {
    */
   async typeInto(pid: number, line: string) {
     const tty = this.ttyOf(pid);
-    return tty ? this.keys(tty, line) : false;
+    if (!tty || !await this.keys(tty, line)) return false;
+    // /model and /effort can ask to confirm the switch; answer it like a person would.
+    if (/^\/(?:model|effort)\b/.test(line)) {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 600));
+        const answer = answerFor(await this.screen(tty).catch(() => ''));
+        if (answer) { await this.keys(tty, answer); break; }
+      }
+    }
+    return true;
   }
   /**
    * Opens a Claude Code chat in a new Terminal tab with the voice_bridge channel and Remote Control on,
@@ -210,6 +220,11 @@ end run`, [command]).catch(() => '');
       const file = join(this.projects, project, `${id}.jsonl`);
       if (existsSync(file)) return file;
     }
+  }
+  /** True when the chat already has a name from /rename (or --name). */
+  async named(id: string) {
+    const file = await this.transcriptFor(id);
+    return file ? (await describeTranscript(file).catch(() => undefined))?.named === true : false;
   }
   async title(id: string) {
     const file = await this.transcriptFor(id);

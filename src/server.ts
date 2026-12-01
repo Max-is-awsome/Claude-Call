@@ -91,7 +91,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     }
     return [...live.values()];
   }
-  const pendingCommands = new Map<string, { command: string; label: string; pid: number }[]>();
+  const pendingCommands = new Map<string, { command: string; label: string; pid: number; quiet?: boolean }[]>();
   const typeCommand = (pid: number, command: string) => claude.typeInto(pid, command).catch(() => false);
   // Settings changes asked for mid-turn are typed once the turn ends, so they don't land in the middle of work.
   function flushCommands(id: string) {
@@ -99,9 +99,9 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     if (!commands) return;
     pendingCommands.delete(id);
     void (async () => {
-      for (const { command, label, pid } of commands) {
+      for (const { command, label, pid, quiet } of commands) {
         const typed = await typeCommand(pid, command);
-        if (!typed && claw.connected) await claw.send(`I couldn’t switch the chat (${label.toLowerCase()}). Type ${command} in it on your Mac.`).catch(() => {});
+        if (!typed && !quiet && claw.connected) await claw.send(`I couldn’t switch the chat (${label.toLowerCase()}). Type ${command} in it on your Mac.`).catch(() => {});
       }
     })();
   }
@@ -276,6 +276,16 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     }
     // A reaction to an approval that must be reviewed in Claude Code is not an answer to pass along.
     if (event) return;
+    // 👍 or 👎 on a question Claude is waiting on answers it yes or no, the same as texting it.
+    const question = Object.values(router.state.events).find(e => e.kind === 'question' && e.clawMessageId === reaction.messageId);
+    if (question && (reaction.reactionType === 'like' || reaction.reactionType === 'dislike')) {
+      if (question.cancelled || question.reply !== null || question.reactionClaimed) return;
+      question.reactionClaimed = true;
+      question.clawReplyId = `reaction:${reaction.messageId}`;
+      router.reply(question.id, reaction.reactionType === 'like' ? 'Yes' : 'No');
+      if (question.callSid) void endCalls([question.callSid]);
+      return;
+    }
     const queued = router.recordReaction(reaction);
     if (!queued) return;
     void deliver(queued.sessionId, queued.text, queued.id).then(result => {
@@ -328,7 +338,20 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       : clear ? undefined : activeTurns.get(id));
     if (turnId) activeTurns.set(id, turnId);
     if (started) runningTurns.set(id, Date.now());
-    if (final !== undefined || clear) { runningTurns.delete(id); setTimeout(() => flushCommands(id), 500).unref(); }
+    if (final !== undefined || clear) {
+      runningTurns.delete(id);
+      // After its first reply, a Terminal chat gets a real name (Claude Code picks one), which Remote Control shows.
+      const session = router.state.sessions[id], conn = liveChannel(id);
+      if (final !== undefined && session?.terminal && !session.named && conn) {
+        session.named = true;
+        router.save();
+        void claude.named(id).then(named => {
+          if (!named) pendingCommands.set(id, [...(pendingCommands.get(id) ?? []), { command: '/rename', label: 'Rename', pid: conn.pid, quiet: true }]);
+          flushCommands(id);
+        });
+      }
+      setTimeout(() => flushCommands(id), 500).unref();
+    }
     const session = router.state.sessions[id];
     if (session && turnId && prompt && router.state.instructions.some(item => item.remote && item.sessionId === id
       && !item.delivered && item.uncertain && item.text === prompt.trim())) {
@@ -434,7 +457,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         const alert = e.kind === 'approval' ? 'Quick approval check' : 'Hey, I could use your help.';
         const options = e.kind === 'approval'
           ? e.approvalCommand ? 'React 👍 to approve once or 👎 to deny.' : 'Review it in Claude Code.'
-          : 'Just text me back when you can.';
+          : 'Text me back, or react 👍 for yes or 👎 for no.';
         const summary = e.kind === 'approval' ? e.question : e.question.slice(0, 1500);
         void sendFromSession(e.sessionId, `${alert}\n${summary}\n\n${options}`).then(result => {
           const id = result?.messageId ?? result?.message_id;

@@ -84,7 +84,7 @@ test('sessions come from Claude Code transcripts and final replies come from the
     writeFileSync(file(ids[2]), userLine('/sub', 'Sidechain', { isSidechain: true }));
     writeFileSync(join(dir, '-workspace', 'not-a-session.jsonl'), userLine('/x', 'x'));
     assert.deepEqual(await describeTranscript(file(ids[0])), { id: ids[0], title: 'Fix the login bug please', cwd: '/workspace' });
-    assert.deepEqual(await describeTranscript(file(ids[1])), { id: ids[1], title: 'Docs pass', cwd: '/other' });
+    assert.deepEqual(await describeTranscript(file(ids[1])), { id: ids[1], title: 'Docs pass', cwd: '/other', named: true });
     assert.equal(await describeTranscript(join(dir, '-workspace', 'not-a-session.jsonl')), undefined);
     const client = new ClaudeClient('claude', dir);
     assert.equal(await client.title(ids[1]), 'Docs pass');
@@ -112,6 +112,7 @@ test('Terminal chats find the claude program and answer their startup questions'
   assert.equal(answerFor('  WARNING: Loading development channels\n\n  ❯ 1. I am using this for local development\n    2. Exit\n\n  Enter to confirm · Esc to cancel'), 'enter');
   assert.equal(answerFor('  Try the new fullscreen renderer?\n\n  ❯ 1. Yes, try it\n    2. Not now\n\n  Enter to confirm · Esc to cancel'), 'down-enter');
   assert.equal(answerFor('  Claude in Chrome extension detected\n\n  ❯ No, keep browser tools off\n    Yes, use my browser\n\n  Enter to confirm · Esc to keep browser tools off'), 'enter');
+  assert.equal(answerFor(' Switch model?\n Your next response will be slower\n ❯ 1. Yes, switch to Sonnet 5.5\n   2. No, go back\n\n Enter to confirm · Esc to cancel'), 'enter');
   assert.equal(answerFor('  /remote-control is active · Continue here, on your phone, or at https://claude.ai/code'), undefined);
   assert.equal(answerFor('  Something new?\n  ❯ 1. Delete everything\n  Enter to confirm'), undefined);
 });
@@ -180,6 +181,7 @@ test('the session menu lists live chats, keeps its numbering, and texts go strai
   const texts: string[] = [];
   const typed: unknown[][] = [];
   claude.typeInto = async (pid, line) => { typed.push([pid, line]); return pid !== 9999; };
+  claude.named = async () => false;
   let receive: (message: ClawMessage) => void;
   let react: (reaction: ClawReaction) => void;
   class Messenger extends Claw {
@@ -261,7 +263,9 @@ test('the session menu lists live chats, keeps its numbering, and texts go strai
       headers: { Authorization: `Bearer ${config.BRIDGE_TOKEN}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ sessionId: 'second', final: 'Done with 2.' }) });
     await new Promise(resolve => setTimeout(resolve, 600));
-    assert.deepEqual(typed.at(-1), [5002, '/effort low']);
+    // The settings change waits for the turn, and the chat gets a real name after its first reply.
+    assert.deepEqual(typed.slice(2), [[5002, '/effort low'], [5002, '/rename']]);
+    assert.equal(router.state.sessions.second.named, true);
 
     const event = router.create('first', 'permission:7', 'npm test', 'approval', 60).event;
     event.approvalCommand = 'npm test';
@@ -804,6 +808,17 @@ test('live permission prompts are relayed to iMessage and a reaction answers the
     await bridge.tick();
     assert.equal(Object.values(router.state.events).some(e => e.callAttempted), false);
 
+    // 👍 on a question Claude is waiting on answers it "Yes".
+    const asked = await fetch(`http://127.0.0.1:${port}/internal/events`, { method: 'POST',
+      headers: { Authorization: `Bearer ${config.BRIDGE_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'chat', key: 'delete-check', question: 'Delete the test file?', kind: 'question' }) }).then(r => r.json());
+    await settle();
+    assert.match(texts.at(-1)!, /Delete the test file\?\n\nText me back, or react 👍 for yes or 👎 for no\./);
+    react!({ type: 'reaction', from: config.USER_PHONE_NUMBER, messageId: 'alert-4', reactionType: 'like' });
+    react!({ type: 'reaction', from: config.USER_PHONE_NUMBER, messageId: 'alert-4', reactionType: 'dislike' });
+    assert.equal(router.state.events[asked.id].reply, 'Yes');
+    assert.deepEqual(router.pending('chat'), []);
+
     // Requests from processes that aren't live channels, or with malformed IDs, are ignored.
     const plain = await openChannel(port, 6002, false);
     sockets.push(plain.ws);
@@ -811,7 +826,7 @@ test('live permission prompts are relayed to iMessage and a reaction answers the
     plain.ws.send(JSON.stringify({ type: 'permission_request', request_id: 'qrstu', tool_name: 'Bash', description: '', input_preview: '{}' }));
     ask('BAD', 'Bash', '{}');
     await settle();
-    assert.equal(texts.length, 3);
+    assert.equal(texts.length, 4);
     const stranger = new WebSocket(`ws://127.0.0.1:${port}/internal/channel`, { headers: { Authorization: 'Bearer wrong' } });
     await once(stranger, 'error');
   } finally {
