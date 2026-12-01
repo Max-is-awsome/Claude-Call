@@ -48,33 +48,18 @@ export function isPlaybackEcho(reply: string, spoken: string) {
 }
 
 export async function streamSpeech(config: Config, text: string, signal: AbortSignal, send: (audio: string) => void, request = fetch) {
-  const fish = config.FISH_AUDIO_ENABLED === false ? undefined : config.FISH_AUDIO_API_KEY;
-  const response = await request(fish ? 'https://api.fish.audio/v1/tts' : `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(config.ELEVENLABS_VOICE_ID)}/stream?output_format=ulaw_8000`, {
+  // ElevenLabs returns 8 kHz μ-law, which SignalWire plays as is.
+  const response = await request(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(config.ELEVENLABS_VOICE_ID)}/stream?output_format=ulaw_8000`, {
     method: 'POST', redirect: 'error', signal,
-    headers: fish ? { Authorization: `Bearer ${fish}`, model: 's2.1-pro-free', 'Content-Type': 'application/json' }
-      : { 'xi-api-key': config.ELEVENLABS_API_KEY!, 'Content-Type': 'application/json' },
-    body: JSON.stringify(fish ? { text, reference_id: config.FISH_AUDIO_VOICE_ID, format: 'pcm', sample_rate: 8000, latency: 'low' }
-      : { text, model_id: 'eleven_flash_v2_5' }),
+    headers: { 'xi-api-key': config.ELEVENLABS_API_KEY!, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, model_id: 'eleven_flash_v2_5' }),
   });
-  if (!response.ok || !response.body) throw new Error(`${fish ? 'Fish Audio' : 'ElevenLabs'} response HTTP ${response.status}`);
-  let trailing = Buffer.alloc(0);
+  if (!response.ok || !response.body) throw new Error(`ElevenLabs response HTTP ${response.status}`);
   for await (const chunk of response.body) {
     signal.throwIfAborted();
-    let audio = Buffer.from(chunk);
-    if (fish) {
-      const pcm = trailing.length ? Buffer.concat([trailing, audio]) : audio;
-      audio = Buffer.alloc(Math.floor(pcm.length / 2));
-      trailing = pcm.subarray(audio.length * 2);
-      for (let i = 0; i < audio.length; i++) {
-        const sample = pcm.readInt16LE(i * 2);
-        const magnitude = Math.min(Math.abs(sample), 32635) + 132;
-        const exponent = 24 - Math.clz32(magnitude);
-        audio[i] = ~((sample < 0 ? 128 : 0) | (exponent << 4) | ((magnitude >> (exponent + 3)) & 15));
-      }
-    }
+    const audio = Buffer.from(chunk);
     for (let offset = 0; offset < audio.length; offset += 3200) send(audio.subarray(offset, offset + 3200).toString('base64'));
   }
-  if (trailing.length) throw new Error('Fish Audio returned incomplete PCM');
 }
 
 export function bridgeVoice(phone: WebSocket, config: Config, context: VoiceContext, actions: VoiceActions,
@@ -89,7 +74,7 @@ export function bridgeVoice(phone: WebSocket, config: Config, context: VoiceCont
   let itemsBeforeCallerTurn: string[] = [];
   let expectedMark: string | undefined;
   let listenAfter = 0, lastSpoken = '';
-  const useExternalSpeech = Boolean((config.FISH_AUDIO_ENABLED !== false && config.FISH_AUDIO_API_KEY) || config.ELEVENLABS_API_KEY);
+  const useExternalSpeech = Boolean(config.ELEVENLABS_API_KEY);
   let useCasualYes = Math.random() < 0.5;
   let speech: AbortController | undefined;
   let callerSpoke = false;

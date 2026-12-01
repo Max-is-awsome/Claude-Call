@@ -345,10 +345,10 @@ test('an explicit thumbs-up waits for the matching Claw result', async () => {
 });
 
 test('echoed notifications are rejected while short answers remain valid', () => {
-  const notification = 'I built the fix for speech cutting out. Please save your Fish Audio key.';
+  const notification = 'I built the fix for speech cutting out. Please save your ElevenLabs key.';
   assert.ok(isPlaybackEcho('I built the fix for speech cutting out!', notification));
   assert.ok(isPlaybackEcho(`Claude said: ${notification}`, notification));
-  assert.equal(isPlaybackEcho('Fish Audio key saved', notification), false);
+  assert.equal(isPlaybackEcho('ElevenLabs key saved', notification), false);
   assert.equal(isPlaybackEcho('Yes', notification), false);
 });
 
@@ -459,23 +459,6 @@ test('a caller correction clears playback and keeps speech after "wait" in the s
     assert.deepEqual(settingsCalls, [{ model: 'opus 5.5', effort: 'high' }]);
     assert.deepEqual(JSON.parse(ai.sent.at(-1).item.output), { fiveHourPercentLeft: 66, weeklyPercentLeft: 50 });
   } finally { phone.receive({ event: 'stop' }); }
-});
-
-test('Fish audio requests 8 kHz PCM and converts samples split across chunks to PCMU', async () => {
-  const frames: string[] = [];
-  const voice = '33f31ddfa74249a683ead2792088622d';
-  await streamSpeech({ ...config, FISH_AUDIO_API_KEY: 'fake-fish-key', FISH_AUDIO_VOICE_ID: voice }, 'Hello', new AbortController().signal, frame => frames.push(frame), async (url, options) => {
-    assert.equal(url, 'https://api.fish.audio/v1/tts');
-    assert.equal(new Headers(options?.headers).get('authorization'), 'Bearer fake-fish-key');
-    assert.deepEqual(JSON.parse(String(options?.body)), { text: 'Hello', reference_id: voice, format: 'pcm', sample_rate: 8000, latency: 'low' });
-    return new Response(new ReadableStream({ start(controller) {
-      controller.enqueue(Uint8Array.of(0));
-      controller.enqueue(Uint8Array.of(0, 255, 127, 0));
-      controller.enqueue(Uint8Array.of(128));
-      controller.close();
-    } }));
-  });
-  assert.deepEqual([...Buffer.concat(frames.map(frame => Buffer.from(frame, 'base64')))], [255, 128, 0]);
 });
 
 test('Claw replies require the allowed sender and exact pending request, and suppress dialing', () => {

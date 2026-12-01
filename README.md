@@ -33,7 +33,7 @@ Store credentials in the local `.env` file. The [SignalWire credentials guide](h
 
 1. In the [OpenAI API dashboard](https://platform.openai.com/api-keys), create a project API key and put it on the `OPENAI_API_KEY=` line in `.env`. The phone conversation itself runs on OpenAI's `gpt-realtime` model, so the project needs access and available usage for it.
 2. Save the Claw Messenger key as `CLAW_API_KEY` in `.env`. Register the receiving iPhone under [Claw Messenger Routes](https://www.clawmessenger.com/routes). The daemon opens the authenticated WebSocket directly. The default `ESCALATION_TIMEOUT_SECONDS` is 60.
-3. For Fish Audio, set `FISH_AUDIO_API_KEY` in `.env`. `FISH_AUDIO_VOICE_ID` selects the voice. With a Fish Audio key, spoken replies use Fish Audio. Otherwise the bridge uses ElevenLabs or OpenAI's voice. [Fish Audio speech API](https://docs.fish.audio/api-reference/endpoint/openapi-v1/text-to-speech)
+3. For the phone voice, set `ELEVENLABS_API_KEY` in `.env`. `ELEVENLABS_VOICE_ID` picks the voice. With an ElevenLabs key, spoken replies use ElevenLabs. Without one, the bridge uses OpenAI's built-in voice. [ElevenLabs text to speech](https://elevenlabs.io/docs/api-reference/text-to-speech/stream)
 4. To use Deepgram Flux for turn detection on calls, add `DEEPGRAM_API_KEY`. The bridge falls back to OpenAI's turn detection if Flux is unavailable. [Deepgram Flux setup](https://developers.deepgram.com/docs/flux/quickstart)
 
 Claw Messenger receives alert texts and replies. Phone audio goes to OpenAI. Call and API usage can incur charges.
