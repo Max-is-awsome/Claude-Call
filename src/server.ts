@@ -9,7 +9,7 @@ import { serverConfig, projectRoot, type Config } from './config.js';
 import { Router, type MirroredReply } from './session-router.js';
 import { Providers, equalSecret, validSignature, xml } from './providers.js';
 import { homedir } from 'node:os';
-import { ClaudeClient, describeTranscript, effortLevels, matchModel, type SessionChoice } from './claude-client.js';
+import { ClaudeClient, describeTranscript, effortLevels, matchModel, remoteControlState, type SessionChoice } from './claude-client.js';
 import { bridgeVoice, type VoiceContext } from './voice-session.js';
 import { Claw, replyReactions, type ClawMessage, type ReplyReaction } from './claw.js';
 import { latestUsageLimit, transcriptPath } from './usage-limit.js';
@@ -82,6 +82,8 @@ export function createBridge(c: Config, router: Router, providers = new Provider
     for (const conn of channels) {
       const session = conn.channel ? sessionForPid(conn.pid) : undefined;
       if (session && !session.terminal) { session.terminal = true; changed = true; }
+      // Every Terminal chat stays open until you delete it.
+      if (session && session.terminal && !session.keepAlive) { session.keepAlive = true; changed = true; }
     }
     if (changed) router.save();
   };
@@ -219,6 +221,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         const conn = liveChannel(id);
         // Closing a chat ends its Claude Code process and Terminal window, and it won't be reopened by later texts.
         session.terminal = false;
+        session.keepAlive = false;
         session.ended = true;
         if (router.state.selectedSessionId === id) router.state.selectedSessionId = undefined;
         if (router.state.textSessionId === id) router.state.textSessionId = undefined;
@@ -712,7 +715,44 @@ export function createBridge(c: Config, router: Router, providers = new Provider
       hangup: () => providers.hangup(grant.callSid),
     }));
   });
-  let ticking = false, lastDial = 0, lastTyping = 0;
+  let ticking = false, lastDial = 0, lastTyping = 0, lastWatch = 0, watching = false;
+  /**
+   * Keeps every Terminal chat you haven't deleted open with Remote Control on: reopens chats whose process is gone
+   * (a crash or a Mac restart), restarts chats whose Remote Control dropped (resuming reconnects it), and closes chats
+   * Claude Code says were deleted in the app.
+   */
+  async function watchChats() {
+    for (const session of Object.values(router.state.sessions)) {
+      if (!session.keepAlive || session.terminal === false) continue;
+      const conn = liveChannel(session.id);
+      const pid = conn?.pid ?? session.pids?.find(candidate => claude.alive(candidate) && currentForPid(candidate)?.id === session.id);
+      const recent = (session.restarts ?? []).filter(at => Date.now() - at < 3_600_000);
+      const state = pid ? remoteControlState(await claude.screenOf(pid)) : undefined;
+      if (state === 'deleted') {
+        session.keepAlive = false; session.terminal = false; session.ended = true;
+        router.save();
+        if (pid) await claude.stopChat(pid).catch(() => false);
+        console.info('[Watch] Closed a chat that was deleted in the app');
+        continue;
+      }
+      const needsRestart = pid ? state === 'failed' && !turnRunning(session.id) : true;
+      if (!needsRestart) continue;
+      if (recent.length >= 3) {
+        if (recent.length === 3 && claw.connected) {
+          session.restarts = [...recent, Date.now()];
+          router.save();
+          await claw.send(`I couldn’t keep ${session.title ?? 'a chat'} running on the Mac. It stopped three times in the last hour.`).catch(() => {});
+        }
+        continue;
+      }
+      if (!await claude.hasTranscript(session.id)) continue;
+      session.restarts = [...recent, Date.now()];
+      router.save();
+      if (pid) await claude.stopChat(pid).catch(() => false);
+      const reopened = await claude.openChat(session.cwd, session.id).catch(() => undefined);
+      console.info(`[Watch] ${pid ? 'Restarted a chat whose Remote Control dropped' : 'Reopened a chat that had stopped'}: ${reopened ? 'ok' : 'failed'}`);
+    }
+  }
   let lastUsageCheck = 0;
   async function checkUsageLimits() {
     if (!claw.connected || Date.now() - lastUsageCheck < 10_000) return;
@@ -755,6 +795,10 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         } catch { e.error = 'Call failed or its outcome is uncertain; no automatic retry'; router.save(); }
       }
     } finally { ticking = false; }
+    if (!watching && Date.now() - lastWatch >= 60_000 && Date.now() - startedAt >= 30_000) {
+      watching = true; lastWatch = Date.now();
+      void watchChats().catch(() => console.warn('[Watch] Chat check failed')).finally(() => { watching = false; });
+    }
     void checkUsageLimits().catch(() => console.warn('[Claw] Could not check Claude Code usage limits'));
   };
   return { server, tick, startText: () => claw.start(), close: () => {

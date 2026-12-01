@@ -19,7 +19,7 @@ import { bridgeVoice, isPlaybackEcho, streamSpeech, waitForCallerTurn } from '..
 import { openFlux } from '../src/deepgram-flux.js';
 import { latestUsageLimit, transcriptPath } from '../src/usage-limit.js';
 import { Claw, parseClawMessage, parseClawReaction, type ClawMessage, type ClawReaction } from '../src/claw.js';
-import { ClaudeClient, answerFor, plainName, describeTranscript, findClaudeBin, lastAssistantText, launchedAsChannel, matchModel } from '../src/claude-client.js';
+import { ClaudeClient, answerFor, plainName, remoteControlState, describeTranscript, findClaudeBin, lastAssistantText, launchedAsChannel, matchModel } from '../src/claude-client.js';
 import { reviewableRequest } from '../src/server.js';
 
 const config: Config = {
@@ -881,6 +881,64 @@ test('desktop app chats text Done after long turns without taking over iMessage 
     if (previousToken === undefined) delete process.env.BRIDGE_TOKEN; else process.env.BRIDGE_TOKEN = previousToken;
     bridge.close(); rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('the watchdog keeps Terminal chats open until they are deleted', async t => {
+  // Screens recorded on the Mac mini: a takeover, a delete from the Air, and a healthy chat.
+  const takeover = '⏺ Remote Control disconnected — another connection took over this \n  session (usually another device or Claude Code session) — this device \n  is standing down (code 4090)\n❯ \n  ⏵⏵ auto mode on\n  Remote Control disconnected · another connection took over this session (us…\n                                                                    /rc failed';
+  const deleted = '  /remote-control is active · Continue here\n⏺ Remote Control disconnected — the server no longer reports this \n  session — it may have been deleted from another device or app (code \n  4090)\n❯ \n  Remote Control disconnected · the server no longer reports this session — i…\n                                                                    /rc failed';
+  const healthy = '  /remote-control is active · Continue here, on your phone\n❯ \n  ⏵⏵ auto mode on                                                     /rc active';
+  assert.equal(remoteControlState(takeover), 'failed');
+  assert.equal(remoteControlState(deleted), 'deleted');
+  assert.equal(remoteControlState(healthy), 'active');
+  assert.equal(remoteControlState(`${takeover}\n  /remote-control is active · Continue here`), 'active');
+
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { dir, router } = tempRouter();
+  const claude = new ClaudeClient();
+  const screens: Record<number, string> = { 8101: takeover, 8102: deleted, 8104: healthy };
+  const stopped: number[] = [], opened: string[] = [];
+  claude.alive = pid => pid in screens;
+  claude.screenOf = async pid => screens[pid] ?? '';
+  claude.hasTranscript = async () => true;
+  claude.stopChat = async pid => { stopped.push(pid); return true; };
+  claude.openChat = async (_cwd, id) => { opened.push(id ?? 'new'); return 9000; };
+  claude.ttyOf = () => undefined;
+  const texts: string[] = [];
+  class Messenger extends Claw { get connected() { return true; } async send(message: string) { texts.push(message); } }
+  const bridge = createBridge(config, router, new Providers(config), claude, Messenger);
+  await once(bridge.server.listen(0, '127.0.0.1'), 'listening');
+  const port = (bridge.server.address() as { port: number }).port;
+  const sockets: WebSocket[] = [];
+  try {
+    const chats = { takeover: 8101, deleted: 8102, crashed: 8103, healthy: 8104 };
+    for (const [id, pid] of Object.entries(chats)) {
+      router.touch(id, '/workspace', undefined, false, undefined, [pid]);
+      if (pid !== 8103) sockets.push((await openChannel(port, pid)).ws);
+    }
+    router.touch('removed', '/workspace', undefined, false, undefined, [8105]);
+    Object.assign(router.state.sessions.removed, { terminal: false, keepAlive: false });
+    router.touch('desktop', '/workspace', undefined, false, undefined, [8106]);
+    // The crashed chat was connected earlier, so it is kept alive too.
+    Object.assign(router.state.sessions.crashed, { terminal: true, keepAlive: true });
+    t.mock.timers.tick(31_000);
+    await bridge.tick();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    // Takeover: restarted. Deleted in the app: closed for good. Crashed: reopened. Healthy, deleted here, desktop: left alone.
+    assert.deepEqual(stopped.sort(), [8101, 8102]);
+    assert.deepEqual(opened.sort(), ['crashed', 'takeover']);
+    assert.equal(router.state.sessions.deleted.keepAlive, false);
+    assert.equal(router.state.sessions.deleted.terminal, false);
+    // A chat that keeps stopping is retried three times an hour, then you get one text about it.
+    for (let round = 0; round < 4; round++) {
+      t.mock.timers.tick(61_000);
+      await bridge.tick();
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.equal(opened.filter(id => id === 'crashed').length, 3);
+    // Both the takeover chat (its fake screen never recovers) and the crashed chat get exactly one text.
+    assert.equal(texts.filter(text => text.includes('stopped three times')).length, 2);
+  } finally { sockets.forEach(ws => ws.close()); bridge.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('channel launch detection, process ancestry, and status line usage', () => {

@@ -160,6 +160,21 @@ export function plainName(generated: string) {
   return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
+/**
+ * Remote Control's state as a Terminal chat's screen shows it. 'deleted' means the chat was deleted in a Claude app:
+ * Claude Code keeps running but says the server no longer reports the session.
+ */
+export function remoteControlState(screen: string): 'active' | 'failed' | 'deleted' | undefined {
+  const tail = screen.slice(-4000).replace(/\s+/g, ' ');
+  const last = (...needles: string[]) => Math.max(...needles.map(needle => tail.lastIndexOf(needle)));
+  const active = last('/remote-control is active', '/rc active');
+  const deleted = last('no longer reports this session', 'deleted from another device');
+  const failed = last('/rc failed', 'Remote Control disconnected');
+  if (deleted > active) return 'deleted';
+  if (failed > active) return 'failed';
+  if (active >= 0) return 'active';
+}
+
 export class ClaudeClient {
   constructor(
     private bin = findClaudeBin(),
@@ -238,6 +253,18 @@ end run`, [command]).catch(() => '');
       const name = generated ? plainName(generated) : undefined;
       if (name) return name === generated || await this.keys(tty, `/rename ${name}`) ? name : undefined;
     }
+  }
+  alive(pid: number) { try { process.kill(pid, 0); return true; } catch { return false; } }
+  async screenOf(pid: number) { const tty = this.ttyOf(pid); return tty ? this.screen(tty).catch(() => '') : ''; }
+  /** Ends a chat's process without typing into it (so nothing half-typed gets sent), and closes its window. */
+  async stopChat(pid: number) {
+    const tty = this.ttyOf(pid);
+    const waitExit = async (ms: number) => { for (const end = Date.now() + ms; Date.now() < end && this.alive(pid);) await new Promise(r => setTimeout(r, 250)); return !this.alive(pid); };
+    try { process.kill(pid, 'SIGTERM'); } catch {}
+    if (!await waitExit(5000)) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+    if (!await waitExit(2000)) return false;
+    if (tty) { await new Promise(r => setTimeout(r, 500)); await this.closeDeadTab(tty).catch(() => false); }
+    return true;
   }
   /** Closes a Terminal window whose program has ended. Windows with anything still running are left alone. */
   async closeDeadTab(tty: string) {
