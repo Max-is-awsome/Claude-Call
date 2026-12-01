@@ -151,7 +151,6 @@ To uninstall, run `claude mcp remove --scope user voice_bridge`, remove this bri
 - [Claude Code hooks](https://code.claude.com/docs/en/hooks)
 - [Claude Code status line](https://code.claude.com/docs/en/statusline)
 - [Claude Code MCP](https://code.claude.com/docs/en/mcp)
-- [Claude Code headless mode](https://code.claude.com/docs/en/headless)
 - [SignalWire stream protocol](https://signalwire.com/docs/compatibility-api/cxml/reference/voice/stream)
 - [SignalWire webhook signatures](https://signalwire.com/docs/compatibility-api/guides/webhook-security)
 - [OpenAI Realtime client events](https://developers.openai.com/api/reference/resources/realtime/client-events)
