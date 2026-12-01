@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 # The background service runs from this folder, and downloads get tidied away or blocked by macOS privacy rules.
 case "$PWD/" in
-  "$HOME/Downloads/"*|"$HOME/Desktop/"*|/Volumes/*|/var/folders/*|/private/var/folders/*)
+  "$HOME/Downloads/"*|"$HOME/Desktop/"*|/Volumes/*|*.app/*|/var/folders/*|/private/var/folders/*)
     dest="$HOME/Claude-Call"
     if [ -e "$dest/.git" ] || { [ -n "$(ls -A "$dest" 2>/dev/null)" ] && ! grep -qs '"name": "claude-call"' "$dest/package.json"; }; then
       echo "$dest already holds a git checkout or other files, so nothing was copied."

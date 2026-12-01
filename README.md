@@ -7,17 +7,17 @@ It's a port of [Codex Call](https://github.com/Max-is-awsome/Codex-Call). The ph
 ## Install
 
 > [!WARNING]
-> **The easy installer has not been tested on a real install.** This covers both the double-click download and the one-line Terminal command. Only a practice run with activation switched off has been done, never a fresh Mac. If it fails, use the [manual setup](#tunnel-and-activation).
+> **The easy installer has not been tested on a real install.** This covers the DMG, the zip, and the one-line Terminal command. Only a practice run with activation switched off has been done, never a fresh Mac. If it fails, use the [manual setup](#tunnel-and-activation).
 
 **Before you start:** a Mac with the Claude app (or Claude Code CLI) installed and signed in, and accounts with SignalWire, OpenAI, ngrok, and Claw Messenger. If this or another Mac has run Codex Call, [turn it off](#turn-off-codex-call-first) first.
 
-1. [Download Claude Call](https://github.com/Max-is-awsome/Claude-Call/releases/latest/download/Claude-Call.zip) and open the zip.
-2. Double-click **Install Claude Call.command**. The first time, macOS blocks it because it isn't from the App Store: click **Done**, open **System Settings → Privacy & Security**, scroll down, click **Open Anyway**, and confirm.
+1. [Download Claude-Call.dmg](https://github.com/Max-is-awsome/Claude-Call/releases/latest/download/Claude-Call.dmg) and open it.
+2. Drag **Claude Call** onto **Applications**, then open it from Applications. The first time, macOS blocks it because Apple hasn't checked it: click **Done**, open **System Settings → Privacy & Security**, scroll down, click **Open Anyway**, and confirm. A Terminal window opens and the installer takes over.
 3. Click **Choose .env file** to use keys you already have, or **Type them in**. [`.env.example`](.env.example) lists the names; the sections below say where to get each value.
 4. Click **Install**, then **Connect number**.
 5. Add your iPhone under [Claw Messenger Routes](https://www.clawmessenger.com/routes), open a new Terminal window, and type `claude`.
 
-The installer downloads Node.js and ngrok if the Mac doesn't have them, copies a downloaded Claude Call to `~/Claude-Call`, builds it, turns it on, and points your SignalWire number at it after asking (the old setting is saved in `data/`). Run it again any time to repair or update.
+The installer downloads Node.js and ngrok if the Mac doesn't have them, copies Claude Call to `~/Claude-Call`, builds it, turns it on, and points your SignalWire number at it after asking (the old setting is saved in `data/`). Run it again any time to repair or update.
 
 **Or paste one line into Terminal.** It replaces steps 1 and 2 and doesn't trigger the macOS block. It downloads the latest Claude Call and starts the same installer:
 
