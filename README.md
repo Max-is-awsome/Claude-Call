@@ -5,7 +5,7 @@ Claude Call connects [Claude Code](https://code.claude.com/docs) to iMessage thr
 It's a port of [Codex Call](https://github.com/Max-is-awsome/Codex-Call). The phone, voice, and iMessage side is unchanged. Where Codex Call talked to the Codex app server and desktop app, Claude Call uses Claude Code [channels](https://code.claude.com/docs/en/channels) (to put texts into a live chat and answer its permission prompts), hooks, an MCP server, and the status line.
 
 > [!IMPORTANT]
-> **Run Claude Call on a dedicated Mac, like a spare Mac mini, not your everyday computer.** It opens a Terminal window for each chat and keeps them running, reopening any that close. It also runs a background service, writes files to your Mac (a `~/Claude-Call` folder, logs, and images you text it, saved to the temp folder and deleted after a day), and changes your SignalWire number's settings. On a computer you use for other things, that gets messy fast.
+> **Run Claude Call on a dedicated Mac, like a spare Mac mini, not your everyday computer.** It opens a Terminal window for each chat and keeps them running, reopening any that close. It also runs a background service, writes files to your Mac (a `~/Claude-Call` folder, logs, and images you text it, saved to the temp folder and deleted after a day). On a computer you use for other things, that gets messy fast.
 
 ## Install
 
