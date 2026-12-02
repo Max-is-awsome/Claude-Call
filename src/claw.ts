@@ -1,10 +1,16 @@
 import WebSocket from 'ws';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { mkdir, writeFile, rm, readdir, stat } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { Config } from './config.js';
 
 const origin = 'https://claw-messenger.onrender.com';
-const incoming = z.object({ type: z.literal('message'), from: z.string(), text: z.string().max(4100),
+const incoming = z.object({ type: z.literal('message'), from: z.string(), text: z.string().max(4100).default(''),
+  attachments: z.array(z.object({ url: z.string(), mimeType: z.string().optional() })).max(10).optional(),
   messageId: z.string().min(1).max(250), service: z.string().optional(), isGroup: z.boolean().optional(),
   isFromMe: z.boolean().optional(), fromMe: z.boolean().optional(), direction: z.string().optional(),
   replyTo: z.object({ messageId: z.string() }).optional(), sentAt: z.string().optional(),
@@ -25,8 +31,42 @@ export function parseClawMessage(frame: unknown, phone: string) {
   if (!result.success) return;
   const m = result.data;
   if (m.from !== phone || m.isGroup || m.isFromMe || m.fromMe || m.direction && !['inbound', 'incoming'].includes(m.direction)
-    || m.service && m.service.toLowerCase() !== 'imessage' || !m.text.trim()) return;
+    || m.service && m.service.toLowerCase() !== 'imessage' || !m.text.trim() && !m.attachments?.length) return;
   return m;
+}
+
+const imageTypes: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'image/heic': 'heic', 'image/heif': 'heif' };
+const imageDir = join(tmpdir(), 'claude-call-images');
+async function pruneImages() {
+  const cutoff = Date.now() - 24 * 3600 * 1000;
+  for (const name of await readdir(imageDir).catch(() => [])) {
+    const path = join(imageDir, name);
+    if (((await stat(path).catch(() => undefined))?.mtimeMs ?? Infinity) < cutoff) await rm(path, { force: true });
+  }
+}
+export async function saveImages(m: ClawMessage): Promise<string[]> {
+  const paths: string[] = [];
+  await pruneImages();
+  for (const { url, mimeType } of m.attachments ?? []) {
+    const ext = imageTypes[(mimeType ?? '').toLowerCase().split(';')[0].trim()];
+    try {
+      if (!ext || new URL(url).protocol !== 'https:') continue;
+      const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(20000) });
+      const bytes = response.ok ? Buffer.from(await response.arrayBuffer()) : undefined;
+      if (!bytes || bytes.length > 20 * 1024 * 1024) continue;
+      await mkdir(imageDir, { recursive: true });
+      const path = join(imageDir, `${randomUUID()}.${ext}`);
+      await writeFile(path, bytes);
+      if (ext.startsWith('hei')) {
+        // Claude can't read HEIC (iPhone's default), so convert with macOS's built-in sips.
+        const jpg = path.replace(/\.hei[cf]$/, '.jpg');
+        await promisify(execFile)('sips', ['-s', 'format', 'jpeg', path, '--out', jpg], { timeout: 20000 });
+        await rm(path, { force: true });
+        paths.push(jpg);
+      } else paths.push(path);
+    } catch { console.warn('[Claw] Could not download an image'); }
+  }
+  return paths;
 }
 
 export class Claw {
@@ -67,7 +107,7 @@ export class Claw {
             return;
           }
           const message = parseClawMessage(frame, this.phone);
-          if (message) this.onReply(message);
+          if (message) void this.withImages(message).then(m => m && this.onReply(m));
         } catch { console.warn('[Claw] Could not process WebSocket message'); }
       });
     });
@@ -77,6 +117,17 @@ export class Claw {
       clearInterval(this.heartbeat);
       if (!this.stopped) this.retry = setTimeout(() => this.start(), Math.min(30000, 1000 * 2 ** Math.min(this.attempt++, 5)));
     });
+  }
+
+  private async withImages(message: ClawMessage) {
+    if (!message.attachments?.length) return message;
+    const paths = await saveImages(message);
+    if (!paths.length && !message.text.trim()) {
+      await this.send('I couldn’t read that image. Try sending a JPEG or PNG.').catch(() => {});
+      return;
+    }
+    const note = paths.map(path => `[Image attached, open it with the Read tool: ${path}]`).join('\n');
+    return { ...message, text: [message.text.trim(), note].filter(Boolean).join('\n') };
   }
 
   async request(path: string, body?: object) {

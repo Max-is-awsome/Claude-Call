@@ -18,7 +18,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { bridgeVoice, isEchoTurn, isPlaybackEcho, streamSpeech, waitForCallerTurn } from '../src/voice-session.js';
 import { openFlux } from '../src/deepgram-flux.js';
 import { latestUsageLimit, transcriptPath } from '../src/usage-limit.js';
-import { Claw, parseClawMessage, parseClawReaction, type ClawMessage, type ClawReaction } from '../src/claw.js';
+import { Claw, parseClawMessage, saveImages, parseClawReaction, type ClawMessage, type ClawReaction } from '../src/claw.js';
 import { ClaudeClient, answerFor, plainName, remoteControlState, describeTranscript, findClaudeBin, lastAssistantText, launchedAsChannel, matchModel } from '../src/claude-client.js';
 import { reviewableRequest } from '../src/server.js';
 
@@ -1041,4 +1041,13 @@ test('channel launch detection, process ancestry, and status line usage', () => 
   assert.deepEqual(usageFromStatus({ rate_limits: { five_hour: { used_percentage: 23.5 }, seven_day: { used_percentage: 41.2 } } }), { fiveHour: 23.5, weekly: 41.2 });
   assert.deepEqual(usageFromStatus({ rate_limits: { seven_day: { used_percentage: 3 } } }), { fiveHour: undefined, weekly: 3 });
   assert.equal(usageFromStatus({ model: {} }), undefined);
+});
+
+test('image-only iMessages are accepted and unsafe image links are skipped', async () => {
+  const frame = {type: 'message', from: config.USER_PHONE_NUMBER, service: 'iMessage', messageId: 'img1', text: '',
+    attachments: [{url: 'http://example.com/a.png', mimeType: 'image/png'}, {url: 'https://example.com/a.pdf', mimeType: 'application/pdf'}]};
+  const message = parseClawMessage(frame, config.USER_PHONE_NUMBER);
+  assert.ok(message);
+  assert.deepEqual(await saveImages(message), []);
+  assert.equal(parseClawMessage({...frame, attachments: []}, config.USER_PHONE_NUMBER), undefined);
 });
