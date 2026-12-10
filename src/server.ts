@@ -429,7 +429,7 @@ export function createBridge(c: Config, router: Router, providers = new Provider
         updateTyping();
         flushFinal(id, reply);
       }
-    } else if (longTurn && turnId && final?.trim()) {
+    } else if (longTurn && turnId) {
       if (session && session.remoteTurn !== turnId && session.notifiedDoneTurn !== turnId && session.pendingDoneTurn !== turnId) {
         session.pendingDoneTurn = turnId;
       }

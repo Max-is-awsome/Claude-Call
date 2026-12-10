@@ -943,6 +943,12 @@ test('desktop app chats text Done after long turns without taking over iMessage 
     await new Promise(resolve => setTimeout(resolve, 50));
     assert.deepEqual(texts, ['Done']);
     assert.equal(router.textTarget()?.id, 'imessage-chat');
+    // A turn that ends without any text (a tool call last, or no transcript) still gets its Done.
+    await handleHook({ ...desktop, hook_event_name: 'UserPromptSubmit', prompt: 'Run the build' });
+    t.mock.timers.tick(130_000);
+    await handleHook({ ...desktop, hook_event_name: 'Stop', last_assistant_message: '' });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.deepEqual(texts.splice(1), ['Done']);
     await handleHook({ ...desktop, hook_event_name: 'UserPromptSubmit', prompt: 'Quick question' });
     t.mock.timers.tick(30_000);
     await handleHook({ ...desktop, hook_event_name: 'Stop', last_assistant_message: 'Answer.' });
