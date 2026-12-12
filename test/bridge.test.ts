@@ -110,6 +110,7 @@ test('Terminal chats find the claude program and answer their startup questions'
   // Screens copied from a real Terminal launch of Claude Code 2.1.330.
   assert.equal(answerFor(' Quick safety check: Is this a project you created or one you trust?\n\n ❯ No, exit\n   Yes, I trust this folder\n\n Enter to confirm · Esc to cancel'), 'down-enter');
   assert.equal(answerFor('  WARNING: Loading development channels\n\n  ❯ 1. I am using this for local development\n    2. Exit\n\n  Enter to confirm · Esc to cancel'), 'enter');
+  assert.equal(answerFor('  WARNING: Loading development channels\n\n  ❯ 1. I am using this for local development\n    2. Exit\n\n  enter to confirm · esc to cancel'), 'enter');
   assert.equal(answerFor('  Try the new fullscreen renderer?\n\n  ❯ 1. Yes, try it\n    2. Not now\n\n  Enter to confirm · Esc to cancel'), 'down-enter');
   assert.equal(answerFor('  Claude in Chrome extension detected\n\n  ❯ No, keep browser tools off\n    Yes, use my browser\n\n  Enter to confirm · Esc to keep browser tools off'), 'enter');
   assert.equal(plainName('documents-folder-model-setup'), 'Documents folder model setup');

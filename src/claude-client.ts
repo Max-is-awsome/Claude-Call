@@ -144,7 +144,8 @@ const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 /** Startup questions Claude Code asks in a new Terminal chat, and the keys that answer them. */
 export function answerFor(screen: string): 'enter' | 'down-enter' | undefined {
   const tail = screen.slice(-1500);
-  if (!tail.includes('Enter to confirm')) return;
+  // Newer Claude Code versions print the hint in lowercase ("enter to confirm").
+  if (!/enter to confirm/i.test(tail)) return;
   if (tail.includes('Yes, I trust this folder') && /❯\s*No, exit/.test(tail)) return 'down-enter';
   if (tail.includes('I am using this for local development') && /❯\s*1\. I am using this/.test(tail)) return 'enter';
   if (tail.includes('Try the new fullscreen renderer') && /❯\s*1\. Yes, try it/.test(tail)) return 'down-enter';
@@ -233,7 +234,7 @@ end run`, [command]).catch(() => '');
       const answer = answerFor(screen);
       const prompt = screen.slice(-1500).match(/trust this folder|local development|fullscreen renderer|Chrome extension detected/)?.[0];
       if (answer && prompt && !answered.has(prompt)) { answered.add(prompt); await this.keys(tty, answer); continue; }
-      if (screen.includes('/remote-control is active') && !screen.slice(-1500).includes('Enter to confirm')) break;
+      if (screen.includes('/remote-control is active') && !/enter to confirm/i.test(screen.slice(-1500))) break;
     }
     const processes = execFileSync('/bin/ps', ['-t', tty.slice('/dev/'.length), '-o', 'pid=,args='], { encoding: 'utf8' });
     const line = processes.split('\n').find(row => row.includes('server:voice_bridge'));
